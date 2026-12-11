@@ -1,0 +1,7 @@
+pyobjc-framework-Quartz
+pyobjc-framework-Cocoa
+pyobjc-framework-Vision
+mss
+opencv-python
+numpy
+pyyaml
