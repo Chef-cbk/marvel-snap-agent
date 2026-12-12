@@ -12,6 +12,44 @@ def glyph(image: np.ndarray) -> np.ndarray:
     return cv2.resize(white, (32, 32), interpolation=cv2.INTER_LINEAR)
 
 
+def cost_glyph(image: np.ndarray) -> np.ndarray:
+    # Discounts turn digits green, increases turn them red. Even dimmed digits
+    # retain a channel difference against the blue badge and dark outline.
+    blue, green, red = cv2.split(image.astype(np.float32))
+    height, width = blue.shape
+    y, x = np.ogrid[:height, :width]
+    distance = np.hypot(y - height // 2, x - width // 2) / min(height, width)
+    for ink, other in ((green, red), (red, green)):
+        colored = (ink > 90) & (ink - np.maximum(blue, other) > 12)
+        if np.count_nonzero(colored & (distance <= 0.25)) >= 7:
+            # Exclude artwork and neighboring badges outside the digit.
+            contrast = np.maximum(ink - (blue + other) / 2, 0)
+            contrast[distance > 0.34] = 0
+            return cv2.resize(contrast, (32, 32), interpolation=cv2.INTER_LINEAR)
+    return glyph(image)
+
+
+def cost_loop_candidate(features: np.ndarray) -> int | None:
+    """Disambiguate similar 0, 5, 6 and 8 shapes. A template match is still required."""
+    center = features[4:-4, 4:-4]
+    mask = (center > 0.52 * center.max()).astype(np.uint8)
+    contours, hierarchy = cv2.findContours(mask, cv2.RETR_CCOMP, cv2.CHAIN_APPROX_SIMPLE)
+    if hierarchy is None:
+        return None
+    heights = [
+        cv2.boundingRect(contour)[3]
+        for contour, (_, _, _, parent) in zip(contours, hierarchy[0])
+        if parent >= 0 and cv2.contourArea(contour) >= 5
+    ]
+    if not heights:
+        return 5
+    if len(heights) == 1:
+        return 0 if heights[0] >= 10 else 6
+    if len(heights) == 2:
+        return 8
+    return None
+
+
 def lane_glyphs(image: np.ndarray) -> tuple[bool, list[np.ndarray]] | None:
     if image.size == 0:
         return None
@@ -94,12 +132,17 @@ class BadgeTemplates:
     def read(self, image: np.ndarray, name: str) -> int | None:
         if image.size == 0:
             return None
-        features = glyph(image)
+        features = cost_glyph(image) if name == "cost" else glyph(image)
+        loop_candidate = cost_loop_candidate(features) if name == "cost" else None
         scores: dict[int, float] = {}
         for value, template in self.samples[name]:
+            if name == "cost" and value in (0, 5, 6, 8) and value != loop_candidate:
+                continue
             correlation = cv2.matchTemplate(features, template[5:-5, 5:-5], cv2.TM_CCOEFF_NORMED)
             label = int(value)
             scores[label] = max(scores.get(label, 0), float(correlation.max()))
+        if len(scores) < 2:
+            return None
         best, runner_up, *_ = sorted(scores.items(), key=lambda item: item[1], reverse=True)
         if best[1] >= 0.87 and best[1] - runner_up[1] >= 0.055:
             return best[0]

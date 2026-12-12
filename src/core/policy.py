@@ -7,6 +7,7 @@ from tempfile import NamedTemporaryFile
 import numpy as np
 
 from src.core.effects import CARDS, LOCATIONS
+from src.core.state import RevealedCard
 
 
 @dataclass(frozen=True)
@@ -32,6 +33,8 @@ class Observation:
     locations: tuple[str | None, str | None, str | None] = (None, None, None)
     hand_size: int = 0
     revealed_allies: int = 0
+    enemy_cards: tuple[tuple[RevealedCard, ...], ...] = ((), (), ())
+    my_cards: tuple[tuple[RevealedCard, ...], ...] = ((), (), ())
 
     @property
     def actions(self) -> tuple[Action, ...]:
@@ -42,6 +45,7 @@ FEATURE_VERSION = 1
 FEATURE_COUNT = 16
 ORDER_FEATURE_VERSION = 3
 PREVIOUS_ORDER_FEATURE_VERSION = 2
+OPPONENT_FEATURE_VERSION = 4
 STAGED_FEATURE_LIMIT = 7
 
 # These columns carry existing weights. Keep their order independent of the catalog.
@@ -65,6 +69,7 @@ PREVIOUS_ORDER_FEATURE_COUNT = (
 FEATURE_COUNTS = {
     FEATURE_VERSION: FEATURE_COUNT,
     ORDER_FEATURE_VERSION: PREVIOUS_ORDER_FEATURE_COUNT + len(ADDED_LOCATION_KINDS),
+    OPPONENT_FEATURE_VERSION: FEATURE_COUNT + 1,
 }
 
 
@@ -97,7 +102,48 @@ def action_features(state: Observation, version: int = FEATURE_VERSION) -> np.nd
     base = np.asarray(rows)
     if version == ORDER_FEATURE_VERSION:
         return np.column_stack((base, order_features(state)))
+    if version == OPPONENT_FEATURE_VERSION:
+        return np.column_stack((base, [has_high_power_target(state, action) for action in state.actions]))
     return base
+
+
+def high_power_targets(state: Observation, action: Action) -> tuple[RevealedCard, ...]:
+    """Visible enemies the play can destroy, assuming the current location stays in effect."""
+    if action is None:
+        return ()
+    card = CARDS.get(action.card_id)
+    if card is None or card.effect.kind != "destroy_high_power_enemy":
+        return ()
+
+    location = LOCATIONS.get(state.locations[action.lane])
+    location_kind = location.effect.kind if location else None
+    blockers = {"prevent_destruction", "suppress_on_reveal"}
+    if location_kind in blockers or location_kind == "disable_card_text":
+        return ()
+
+    def ongoing_kind(card_id: str | None) -> str | None:
+        subject = CARDS.get(card_id)
+        if location_kind != "suppress_ongoing" and subject and subject.effect.timing == "ongoing":
+            return subject.effect.kind
+        return None
+
+    enemies = state.enemy_cards[action.lane]
+    # A blocker applies to the whole lane even if its own Power is unreadable.
+    if any(ongoing_kind(enemy.card_id) in blockers for enemy in enemies):
+        return ()
+    if any(ongoing_kind(ally.card_id) in blockers for ally in state.my_cards[action.lane]):
+        return ()
+    if any(play.lane == action.lane and ongoing_kind(play.card_id) in blockers for play in state.staged):
+        return ()
+    return tuple(
+        enemy for enemy in enemies
+        if enemy.power is not None and enemy.power >= card.effect.limit
+        and ongoing_kind(enemy.card_id) != "protect_self"
+    )
+
+
+def has_high_power_target(state: Observation, action: Action) -> bool:
+    return bool(high_power_targets(state, action))
 
 
 def order_features(state: Observation) -> np.ndarray:
@@ -148,6 +194,11 @@ class Policy:
     @classmethod
     def fresh(cls, feature_version: int = FEATURE_VERSION) -> Policy:
         return cls(np.zeros(FEATURE_COUNTS[feature_version]), feature_version=feature_version)
+
+    def with_opponent_features(self) -> Policy:
+        if self.feature_version != FEATURE_VERSION:
+            raise ValueError("Opponent drill requires the allocation policy as its base.")
+        return Policy(np.pad(self.weights, (0, 1)), self.episodes, OPPONENT_FEATURE_VERSION)
 
     @classmethod
     def load(cls, path: Path) -> Policy:

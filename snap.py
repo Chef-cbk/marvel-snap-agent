@@ -2,15 +2,23 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter
+from itertools import permutations
 import json
 from pathlib import Path
 
+import numpy as np
+
 from src.core.effects import CARDS
-from src.core.policy import FEATURE_VERSION, ORDER_FEATURE_VERSION, Policy
-from src.core.training import DRILLS, OrderDrill, evaluate, train
+from src.core.policy import (
+    FEATURE_COUNT, FEATURE_VERSION, OPPONENT_FEATURE_VERSION, ORDER_FEATURE_VERSION, Policy,
+)
+from src.core.training import DRILLS, OrderDrill, ShangChiDrill, evaluate, train
 
 
 ROOT = Path(__file__).resolve().parent
+DEFAULT_MODEL = ROOT / "runs/policy.npz"
+DRILL_MODELS = {"order": ROOT / "runs/policy-order.npz", "shang-chi": ROOT / "runs/policy-opponent.npz"}
+DRILL_VERSIONS = {"order": ORDER_FEATURE_VERSION, "shang-chi": OPPONENT_FEATURE_VERSION}
 
 
 def positive(value: str) -> int:
@@ -35,7 +43,7 @@ def summary(results: list[float]) -> str:
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Train and run the SNAP card placement agent on macOS.")
     commands = parser.add_subparsers(dest="command", required=True)
-    training = commands.add_parser("train", help="Train offline with an allocation or placement order drill")
+    training = commands.add_parser("train", help="Train offline with an allocation, placement order, or Shang-Chi drill")
     training.add_argument("--episodes", type=positive, default=3000)
     training.add_argument("--seed", type=seed_value, default=42)
     training.add_argument("--resume", action="store_true", help="Continue from the saved policy")
@@ -58,8 +66,7 @@ def parse_args() -> argparse.Namespace:
         command.add_argument("--config", type=Path, default=ROOT / "config/rois.yaml")
     args = parser.parse_args()
     if args.model is None:
-        name = "policy-order.npz" if getattr(args, "drill", None) == "order" else "policy.npz"
-        args.model = ROOT / "runs" / name
+        args.model = DRILL_MODELS.get(getattr(args, "drill", None), DEFAULT_MODEL)
     if args.command == "play" and args.queue and not args.execute:
         parser.error("play --queue requires --execute")
     return args
@@ -70,14 +77,19 @@ def main() -> None:
     if args.command == "train":
         if args.model.exists() and not args.resume:
             raise ValueError(f"Checkpoint already exists: {args.model}. Use --resume or choose another --model path.")
-        version = ORDER_FEATURE_VERSION if args.drill == "order" else FEATURE_VERSION
-        policy = Policy.load(args.model) if args.resume else Policy.fresh(version)
+        version = DRILL_VERSIONS.get(args.drill, FEATURE_VERSION)
+        if args.resume:
+            policy = Policy.load(args.model)
+        elif args.drill == "shang-chi":
+            policy = Policy.load(DEFAULT_MODEL).with_opponent_features()
+        else:
+            policy = Policy.fresh(version)
         if policy.feature_version != version:
             raise ValueError(f"Checkpoint uses incompatible policy features for the {args.drill} drill.")
         train(
             policy, args.episodes, args.seed,
             lambda count, batch: print(f"Episode {count}: {summary(batch)}", flush=True),
-            DRILLS[args.drill],
+            DRILLS[args.drill], trainable_from=FEATURE_COUNT if args.drill == "shang-chi" else 0,
         )
         policy.save(args.model)
         print(f"Saved {policy.episodes} trained episodes to {args.model}")
@@ -86,8 +98,6 @@ def main() -> None:
         policy = Policy.load(args.model)
         drill_type = DRILLS[args.drill]
         if drill_type is OrderDrill:
-            import numpy as np
-
             for order in (("america_chavez", "ironheart"), ("ironheart", "america_chavez")):
                 drill = OrderDrill(np.random.default_rng(args.seed))
                 for card_id in order:
@@ -95,6 +105,25 @@ def main() -> None:
                 drill.step(None)
                 names = " then ".join(CARDS[card_id].name for card_id in order)
                 print(f"{names} = {drill.resolved_power} Power (target above {drill.target_power})")
+        if drill_type is ShangChiDrill:
+            baseline = Policy.load(DEFAULT_MODEL)
+            protected_results = []
+            for target, decoy in permutations(range(3), 2):
+                state = ShangChiDrill(np.random.default_rng(args.seed), (target, decoy)).observe()
+                original_action = baseline.rank(state)[0][0]
+                trained_action = policy.rank(state)[0][0]
+                original = f"lane {original_action.lane + 1}" if original_action else "End Turn"
+                trained = f"lane {trained_action.lane + 1}" if trained_action else "End Turn"
+                print(
+                    f"12 Power in lane {target + 1}, 4+4+4 Power in lane {decoy + 1}"
+                    f" | original: {original} | trained: {trained}"
+                )
+                for protection in ShangChiDrill.PROTECTIONS:
+                    drill = ShangChiDrill(np.random.default_rng(args.seed), (target, decoy), protection=protection)
+                    action = policy.rank(drill.observe())[0][0]
+                    protected_results.append(action is not None and action.lane == target)
+            print(f"Chose the unprotected target in {sum(protected_results)}/{len(protected_results)} cases")
+            print(f"Original: {summary(evaluate(baseline, args.episodes, args.seed, drill_type))}")
         print(f"Policy:  {summary(evaluate(policy, args.episodes, args.seed, drill_type))}")
         print(f"Random:  {summary(evaluate(None, args.episodes, args.seed, drill_type))}")
         return
@@ -104,12 +133,14 @@ def main() -> None:
     from src.control.live import card_record, describe_action, lane_access_record, play_match
     from src.vision.badges import BadgeTemplates
     from src.vision.card_identity import CardIdentity
+    from src.vision.opponent_board import OpponentBoardReader
     from src.vision.screen_reader import ScreenReader
 
     templates = BadgeTemplates(ROOT / "config/badges.npz")
     with args.config.open(encoding="utf-8") as config_file:
         reader = ScreenReader(
             yaml.safe_load(config_file), templates, CardIdentity(ROOT / "config/deck_signatures.npz"),
+            OpponentBoardReader(ROOT / "config/opponent_signatures.npz"),
         )
     if args.command == "play":
         play_match(
@@ -134,6 +165,8 @@ def main() -> None:
         "lane_access": lane_access_record(state.lanes),
         "hand": [
             {"slot": c.slot_index + 1, "playable": c.playable, "cost": c.cost, "power": c.power,
+             "location_blocked_lanes": [lane.lane_id + 1 for lane in state.lanes if lane.blocks_card(c)],
+             "eligible_lanes": [p.lane + 1 for p in observation.plays if p.slot == c.slot_index] if observation else [],
              **card_record(c.card_id)}
             for c in state.hand
         ],

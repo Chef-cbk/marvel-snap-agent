@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from enum import Enum
+from typing import Literal
 
 
 class GamePhase(str, Enum):
@@ -23,6 +24,33 @@ class HandCard:
     card_id: str | None = None
 
 
+@dataclass(frozen=True)
+class CardPlayRestriction:
+    stat: Literal["cost", "power"]
+    comparison: Literal["at_most", "at_least", "equal"]
+    limit: int
+
+    def blocks(self, card: HandCard) -> bool:
+        value = card.cost if self.stat == "cost" else card.power
+        if value is None:
+            return False
+        if self.comparison == "at_most":
+            return value <= self.limit
+        if self.comparison == "at_least":
+            return value >= self.limit
+        return value == self.limit
+
+
+@dataclass(frozen=True)
+class RevealedCard:
+    slot_index: int
+    card_id: str | None
+    power: int | None
+    track_id: int | None = None
+    remembered_name: bool = False
+    rechecked_badge: bool = False
+
+
 @dataclass
 class LaneState:
     lane_id: int
@@ -35,6 +63,15 @@ class LaneState:
     location_id: str | None = None
     location_title_read: str | None = None
     location_rule_read: str | None = None
+    card_play_restriction: CardPlayRestriction | None = None
+    enemy_cards: tuple[RevealedCard, ...] = ()
+    # Slots with visible artwork include this turn's staged plays. Only
+    # confirmed cards still visible on a later turn enter my_cards.
+    visible_ally_slots: tuple[int, ...] = ()
+    my_cards: tuple[RevealedCard, ...] = ()
+
+    def blocks_card(self, card: HandCard) -> bool:
+        return self.card_play_restriction is not None and self.card_play_restriction.blocks(card)
 
     @property
     def block_reason(self) -> str | None:

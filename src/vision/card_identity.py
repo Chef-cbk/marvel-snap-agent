@@ -12,10 +12,11 @@ from src.core.state import HandCard
 CARD_NAME_KEYS = {name_key(name): card_id for card_id, name in CARD_NAMES.items()}
 NEAR_OFFSETS = (0, -0.009, 0.009), (0, -0.008, 0.008)
 WIDE_OFFSETS = (0, -0.006, 0.006, -0.012, 0.012, -0.018, 0.018), (0, -0.006, 0.006, -0.012, 0.012)
+FINE_OFFSETS = (0, -0.003, 0.003), (0, -0.003, 0.003, -0.009, 0.009, -0.012, 0.012)
 
 
 def card_art_signature(
-    image: np.ndarray, card: HandCard, offset_x: float = 0, offset_y: float = 0,
+    image: np.ndarray, card: HandCard, offset_x: float = 0, offset_y: float = 0, padding_y: float = 0,
 ) -> np.ndarray | None:
     height, width = image.shape[:2]
     left, top, right, _ = card.bbox_norm
@@ -23,7 +24,7 @@ def card_art_signature(
     span = right - left - 0.028
     # Use the interior artwork. Cost, Power, nameplate and borders change during play.
     region = image[
-        round((top + 0.029 + offset_y) * height):round((top + 0.072 + offset_y) * height),
+        round((top + 0.029 + offset_y - padding_y) * height):round((top + 0.072 + offset_y + padding_y) * height),
         round((center - 0.29 * span + offset_x) * width):round((center + 0.29 * span + offset_x) * width),
     ]
     if region.size == 0:
@@ -48,19 +49,28 @@ class CardIdentity:
             return match
         # A wider search helps when the badge estimate shifts the artwork crop.
         # Require a clearer lead over other cards when accepting a lower match score.
-        return self.match_art(image, card, WIDE_OFFSETS, min_score=0.74, min_margin=0.22)
+        match = self.match_art(image, card, WIDE_OFFSETS, min_score=0.74, min_margin=0.22)
+        if match is not None:
+            return match
+        # A smaller hand enlarges the artwork. Check finer alignment at both
+        # heights with a higher confidence threshold before relying on name OCR.
+        return self.match_art(image, card, FINE_OFFSETS, min_score=0.85, min_margin=0.22, padding=(0, 0.0055))
 
     def match_art(
         self, image: np.ndarray, card: HandCard,
         offsets: tuple[tuple[float, ...], tuple[float, ...]], *, min_score: float, min_margin: float,
+        padding: tuple[float, ...] = (0,),
     ) -> str | None:
         signatures = [
-            signature for x in offsets[0] for y in offsets[1]
-            if (signature := card_art_signature(image, card, x, y)) is not None
+            signature for x in offsets[0] for y in offsets[1] for pad in padding
+            if (signature := card_art_signature(image, card, x, y, pad)) is not None
         ]
         if not signatures:
             return None
-        scores = (self.signatures @ np.stack(signatures).T).max(axis=1)
+        return self.match_signatures(np.stack(signatures), min_score=min_score, min_margin=min_margin)
+
+    def match_signatures(self, signatures: np.ndarray, *, min_score: float, min_margin: float) -> str | None:
+        scores = (self.signatures @ signatures.T).max(axis=1)
         ranked = sorted(
             ((float(scores[self.indices[card_id]].max()), card_id) for card_id in self.labels),
             reverse=True,

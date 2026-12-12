@@ -12,10 +12,12 @@ import Quartz
 
 from src.control.mouse_macos import click_norm, move_norm, smooth_drag_norm
 from src.core.effects import CARD_NAMES, CARDS, LOCATIONS
-from src.core.policy import Action, Play, Policy
+from src.core.policy import Action, Play, Policy, has_high_power_target
 from src.core.state import GamePhase, LaneState
 from src.core.window import WindowRect, find_snap_window, list_visible_windows
+from src.vision.board_memory import BoardMemory
 from src.vision.capture import ScreenCapturer
+from src.vision.ocr import require_vision
 from src.vision.screen_reader import TERMINAL, LaneScore, ScreenReader, ScreenState, crop, read_text
 
 
@@ -41,6 +43,18 @@ def lane_access_record(lanes: tuple[LaneState, ...]) -> list[dict]:
             "location_ocr": lane.location_title_read,
             "effect": asdict(location.effect) if location else None,
             "effect_ocr": lane.location_rule_read,
+            "card_play_restriction": asdict(lane.card_play_restriction) if lane.card_play_restriction else None,
+            "my_cards": [
+                {"slot": card.slot_index + 1, "track_id": card.track_id, **card_record(card.card_id)}
+                for card in lane.my_cards
+            ],
+            "enemy_cards": [
+                {"slot": card.slot_index + 1, "card_id": card.card_id,
+                 "name": CARD_NAMES.get(card.card_id), "power": card.power,
+                 **({"track_id": card.track_id, "remembered_name": card.remembered_name,
+                     "rechecked_badge": card.rechecked_badge} if card.track_id is not None else {})}
+                for card in lane.enemy_cards
+            ],
         })
     return rows
 
@@ -99,8 +113,13 @@ def decision_record(
                 "cost": card.cost,
                 "power": card.power,
                 "playable_badge": card.playable,
+                "location_blocked_lanes": [lane.lane_id + 1 for lane in state.lanes if lane.blocks_card(card)],
                 "eligible_lanes": [play.lane + 1 for play in observation.plays if play.slot == card.slot_index],
                 "offered_lanes": [play.lane + 1 for play in offered_plays if play.slot == card.slot_index],
+                **({"target_lanes": [
+                    play.lane + 1 for play in observation.plays
+                    if play.slot == card.slot_index and has_high_power_target(observation, play)
+                ]} if card.card_id == "shang_chi" else {}),
             }
             for card in state.hand
         ],
@@ -238,6 +257,7 @@ def queue_match(capturer: ScreenCapturer, window: WindowRect, ui: dict, wait: in
     raise RuntimeError("Matchmaking did not start from the main menu.")
 
 
+@require_vision()
 def play_match(
     reader: ScreenReader, policy: Policy, *, execute: bool, timeout: int, wait: int, queue: bool = False,
     trace_dir: Path | None = None,
@@ -256,6 +276,7 @@ def play_match(
         trace_dir.mkdir(parents=True)
 
     capturer = ScreenCapturer()
+    board_memory = BoardMemory(reader)
     decision_number = 0
     submitted_turn = None
     submit_time = None
@@ -378,6 +399,7 @@ def play_match(
             detailed = replace(detailed, observation=replace(
                 detailed.observation, staged=tuple(staged), revealed_allies=revealed_allies,
             ))
+            detailed = board_memory.update(detailed, image)
             candidates = () if turn == submitted_turn else tuple(
                 p for p in detailed.observation.plays if (p.slot, p.lane) not in blocked_plays
             )
@@ -410,6 +432,16 @@ def play_match(
                     if not cv2.imwrite(str(board_path), crop(image, board_box)):
                         raise RuntimeError(f"Could not save board evidence at {board_path}")
                     record["lane_access_evidence"] = board_path.name
+                    areas = [lane["enemy_cards_area"] for lane in lane_configs if "enemy_cards_area" in lane]
+                    if reader.opponent_board is not None and areas:
+                        enemy_box = (
+                            min(area[0] for area in areas), min(area[1] for area in areas),
+                            max(area[2] for area in areas), max(area[3] for area in areas),
+                        )
+                        enemy_path = trace_dir / f"decision-{decision_number:03}-opponent.png"
+                        if not cv2.imwrite(str(enemy_path), crop(image, enemy_box)):
+                            raise RuntimeError(f"Could not save opponent evidence at {enemy_path}")
+                        record["opponent_cards_evidence"] = enemy_path.name
                 if score_frames is not None:
                     score_path = trace_dir / f"decision-{decision_number:03}-lanes.png"
                     if not cv2.imwrite(str(score_path), lane_evidence(score_frames, reader.config["lanes"])):

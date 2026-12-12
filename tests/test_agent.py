@@ -1,6 +1,7 @@
 from contextlib import redirect_stdout
+from dataclasses import replace
 import io
-from itertools import count
+from itertools import count, permutations
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
@@ -9,9 +10,12 @@ from unittest.mock import Mock, patch
 import numpy as np
 
 from src.control.live import decision_record, play_match
-from src.core.policy import ORDER_FEATURE_VERSION, Observation, Play, Policy, action_features
-from src.core.state import GamePhase, HandCard
-from src.core.training import OrderDrill, evaluate, train
+from src.core.policy import (
+    FEATURE_COUNT, OPPONENT_FEATURE_VERSION, ORDER_FEATURE_VERSION, Observation, Play, Policy, action_features,
+    has_high_power_target, high_power_targets,
+)
+from src.core.state import GamePhase, HandCard, RevealedCard
+from src.core.training import OrderDrill, ShangChiDrill, evaluate, train
 from src.core.window import WindowRect
 from src.vision.screen_reader import ScreenState
 
@@ -79,6 +83,84 @@ class AgentTests(unittest.TestCase):
         self.assertEqual(saved.feature_version, ORDER_FEATURE_VERSION)
         self.assertEqual(evaluate(saved, 100, 2026, OrderDrill), [1] * 100)
         self.assertLess(sum(evaluate(None, 100, 2026, OrderDrill)), 0)
+
+    def test_shang_chi_sees_the_target_when_equal_total_lanes_are_swapped(self):
+        drills = [ShangChiDrill(np.random.default_rng(12), pair) for pair in ((0, 1), (1, 0))]
+        first, swapped = (drill.observe() for drill in drills)
+        self.assertEqual(first.margins[:2], (-12, -12))
+        np.testing.assert_array_equal(action_features(first), action_features(swapped))
+        np.testing.assert_array_equal(action_features(first, OPPONENT_FEATURE_VERSION)[:, -1], [1, 0, 0])
+        np.testing.assert_array_equal(action_features(swapped, OPPONENT_FEATURE_VERSION)[:, -1], [0, 1, 0])
+        for drill in drills:
+            for action in drill.plays:
+                self.assertEqual(drill.step(action), (1 if action.lane == drill.target_lane else -1, True))
+
+    def test_shang_chi_uses_visible_power_at_the_threshold_even_without_a_card_name(self):
+        state = ShangChiDrill(np.random.default_rng(12), (0, 1)).observe()
+        for power, expected in ((None, 0), (9, 0), (10, 1)):
+            with self.subTest(power=power):
+                updated = replace(state, enemy_cards=((RevealedCard(0, None, power),), *state.enemy_cards[1:]))
+                features = action_features(updated, OPPONENT_FEATURE_VERSION)
+                np.testing.assert_array_equal(features[:, -1], [expected, 0, 0])
+
+    def test_shang_chi_ignores_protected_decoys_in_every_lane_pair(self):
+        policy = Policy.fresh(OPPONENT_FEATURE_VERSION)
+        policy.weights[-1] = 1
+        for protection in ShangChiDrill.PROTECTIONS:
+            for target, decoy in permutations(range(3), 2):
+                with self.subTest(protection=protection, target=target, decoy=decoy):
+                    drill = ShangChiDrill(np.random.default_rng(12), (target, decoy), protection=protection)
+                    state = drill.observe()
+                    self.assertEqual((state.margins[target], state.margins[decoy]), (-12, -12))
+                    self.assertEqual({p.lane for p in state.plays}, {target, decoy})
+                    self.assertEqual(policy.rank(state)[0][0].lane, target)
+                    for play in state.plays:
+                        self.assertEqual(has_high_power_target(state, play), play.lane == target)
+                        self.assertEqual(drill.step(play), (1 if play.lane == target else -1, True))
+
+    def test_colossus_only_protects_itself_and_ongoing_can_be_disabled(self):
+        play = Play(0, 0, 4, 3, "shang_chi")
+        colossus = RevealedCard(0, "colossus", 12)
+        other = RevealedCard(1, None, 10)
+        state = Observation(4, 1, (0, 0, 0), (play,), enemy_cards=((colossus, other), (), ()))
+        self.assertEqual(high_power_targets(state, play), (other,))
+        self.assertFalse(has_high_power_target(state, replace(play, card_id="cable")))
+        self.assertFalse(has_high_power_target(state, None))
+        for blocker in ("armor", "cosmo"):
+            with self.subTest(blocker=blocker):
+                lane = (colossus, other, RevealedCard(2, blocker, None, remembered_name=True))
+                protected = replace(state, enemy_cards=(lane, (), ()))
+                self.assertFalse(has_high_power_target(protected, play))
+                silenced = replace(protected, locations=("isle_of_silence", None, None))
+                self.assertEqual(high_power_targets(silenced, play), (colossus, other))
+
+    def test_staged_protection_only_affects_later_plays_in_its_lane(self):
+        state = ShangChiDrill(np.random.default_rng(12), (0, 1)).observe()
+        for blocker in ("armor", "cosmo"):
+            with self.subTest(blocker=blocker):
+                staged = Play(1, 0, 2, 2, blocker)
+                here = replace(state, staged=(staged,))
+                elsewhere = replace(state, staged=(replace(staged, lane=1),))
+                self.assertFalse(has_high_power_target(here, state.plays[0]))
+                self.assertTrue(has_high_power_target(elsewhere, state.plays[0]))
+                self.assertTrue(has_high_power_target(
+                    replace(here, locations=("isle_of_silence", None, None)), state.plays[0],
+                ))
+
+    def test_shang_chi_policy_learns_the_target_with_existing_weights_frozen(self):
+        baseline = Policy.fresh()
+        baseline.weights[:] = np.linspace(-0.1, 0.1, FEATURE_COUNT)
+        original_weights = baseline.weights.copy()
+        policy = baseline.with_opponent_features()
+        train(policy, 600, 42, lambda *_: None, ShangChiDrill, trainable_from=FEATURE_COUNT)
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "policy-opponent.npz"
+            policy.save(path)
+            saved = Policy.load(path)
+        np.testing.assert_array_equal(baseline.weights, original_weights)
+        np.testing.assert_array_equal(saved.weights[:FEATURE_COUNT], original_weights)
+        self.assertGreater(saved.weights[-1], 0)
+        self.assertEqual(evaluate(saved, 100, 2026, ShangChiDrill), [1] * 100)
 
     def test_load_previous_order_checkpoint_with_new_location_features(self):
         old_weights = np.arange(183, dtype=float)

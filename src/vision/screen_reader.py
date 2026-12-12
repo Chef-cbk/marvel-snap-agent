@@ -5,15 +5,14 @@ import re
 
 import cv2
 import numpy as np
-import objc
-import Vision
-from Foundation import NSData
 
-from src.core.effects import LOCATIONS, name_key
+from src.core.effects import LOCATION_CARD_RESTRICTIONS, LOCATIONS, name_key
 from src.core.policy import Observation, Play
 from src.core.state import GamePhase, HandCard, LaneState
 from src.vision.badges import BadgeTemplates
 from src.vision.card_identity import CardIdentity, read_card_name
+from src.vision.ocr import end_turn_text, location_text, read_text, retreat_text
+from src.vision.opponent_board import OpponentBoardReader
 
 
 def crop(image: np.ndarray, box: list[float] | tuple[float, ...]) -> np.ndarray:
@@ -22,30 +21,11 @@ def crop(image: np.ndarray, box: list[float] | tuple[float, ...]) -> np.ndarray:
     return image[round(y1 * height):round(y2 * height), round(x1 * width):round(x2 * width)]
 
 
-def read_text(image: np.ndarray, scale: int = 2) -> list[str]:
-    if image.size == 0:
-        return []
-    if scale != 1:
-        image = cv2.resize(image, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC)
-    image = cv2.copyMakeBorder(image, 14, 14, 16, 16, cv2.BORDER_CONSTANT)
-    ok, encoded = cv2.imencode(".png", image)
-    if not ok:
-        return []
-    with objc.autorelease_pool():
-        data = NSData.dataWithBytes_length_(encoded.tobytes(), encoded.size)
-        request = Vision.VNRecognizeTextRequest.alloc().init()
-        request.setRecognitionLanguages_(["en-US"])
-        request.setUsesLanguageCorrection_(False)
-        handler = Vision.VNImageRequestHandler.alloc().initWithData_options_(data, {})
-        succeeded, error = handler.performRequests_error_([request], None)
-        if not succeeded:
-            raise RuntimeError(f"macOS Vision OCR failed: {error}")
-        lines = []
-        for observation in request.results():
-            candidates = observation.topCandidates_(1)
-            if candidates:
-                lines.append(str(candidates[0].string()).strip().upper())
-        return lines
+def board_image(image: np.ndarray) -> np.ndarray:
+    height, width = image.shape[:2]
+    if width == 631:
+        return image
+    return cv2.resize(image, (631, round(height * 631 / width)), interpolation=cv2.INTER_AREA)
 
 
 def number(image: np.ndarray, low: int, high: int, scale: int = 3) -> int | None:
@@ -94,8 +74,17 @@ def read_hand(
     dim_blue = cv2.inRange(hsv, (114, 65, 85), (125, 155, 120))
     cost_mask = cv2.bitwise_or(blue, dim_blue)
     cost_scores = np.maximum(badge_scores(cost_mask, 5), badge_scores(cost_mask, 7))
+
+    def cost_peak_score(peak: tuple[float, int, int]) -> float:
+        # A blue glow can score just above the badge. Break near ties in favor
+        # of a center containing white, green or red ink.
+        score, x, y = peak
+        center = badge_band[max(0, y - 2):y + 3, max(0, x - 2):x + 3, 1:]
+        return score if np.count_nonzero(center > 100) >= 3 else score * 0.98
+
     centers: list[tuple[int, int]] = []
-    for _, x, y in badge_peaks(cost_scores, 8, 0.32):
+    peaks = badge_peaks(cost_scores, 8, 0.32)
+    for _, x, y in sorted(peaks, key=cost_peak_score, reverse=True):
         if 0.135 * width <= x0 + x <= 0.84 * width and 8 <= y < cost_mask.shape[0] - 8:
             if all(abs(x - cx) > width * 0.060 for cx, _ in centers):
                 centers.append((x, y))
@@ -194,8 +183,14 @@ def location_identity(lines: list[str]) -> tuple[str | None, str | None, str | N
         location_id = "kyln"
     if key == "SINISTERLAND" and "COPYANOTHERLOCATION" in rule_key:
         location_id = "sinister_london"
-    if key in {"ELONINGVATS", "HLONINGVATS"} and "AFTERYOUPLAYACARDHEREADDACOPYTOYOURHAND" in rule_key:
+    # Require the destination as well as the noisy title. Sinister London
+    # starts with the same rule but sends its copy to another location.
+    if key in {"ELONINGVATS", "GLONINGVATS", "HLONINGVATS"} and re.fullmatch(
+        r"A[FT]TERYOUPLAYACARDHEREADDACOPYTOYOURHAND", rule_key
+    ):
         location_id = "cloning_vats"
+    if key in {"THIEWISKELIAN", "THEWISKELIAN"} and rule_key == "FILLEACHPLAYERSHANDWITHRANDOMCARDS":
+        location_id = "the_triskelion"
     return location_id, title, rule or None
 
 
@@ -223,9 +218,12 @@ def location_restrictions(lines: list[str], turn: int | None) -> tuple[int, bool
     return capacity, locked
 
 
-def board_card_count(image: np.ndarray, card_badges: np.ndarray, slots: list[list[float]]) -> int:
+def board_occupancy(
+    image: np.ndarray, card_badges: np.ndarray, slots: list[list[float]],
+) -> tuple[int, tuple[int, ...]]:
     count = 0
-    for cx, cy in slots:
+    visible = []
+    for slot, (cx, cy) in enumerate(slots):
         body = crop(image, (cx - 0.032, cy - 0.025, cx + 0.032, cy + 0.025))
         if not body.size:
             continue
@@ -237,6 +235,7 @@ def board_card_count(image: np.ndarray, card_badges: np.ndarray, slots: list[lis
         badge = crop(card_badges, (cx + 0.023, cy - 0.049, cx + 0.061, cy - 0.021))
         if badge.size and badge.max() >= 0.52:
             count += 1
+            visible.append(slot)
             continue
 
         # The standard blue SNAP back covers the slot even before the card has a visible power badge.
@@ -245,7 +244,11 @@ def board_card_count(image: np.ndarray, card_badges: np.ndarray, slots: list[lis
         pale = cv2.inRange(hsv, (0, 0, 185), (179, 94, 255))
         if cv2.countNonZero(blue) / blue.size > 0.42 and cv2.countNonZero(pale) / pale.size > 0.18:
             count += 1
-    return count
+    return count, tuple(visible)
+
+
+def board_card_count(image: np.ndarray, card_badges: np.ndarray, slots: list[list[float]]) -> int:
+    return board_occupancy(image, card_badges, slots)[0]
 
 
 def lane_color_margin(image: np.ndarray, lane: dict) -> int:
@@ -284,10 +287,11 @@ TERMINAL = {"VICTORY", "DEFEAT", "DEFEATED", "TIE", "DRAW", "ESCAPED", "RETREATE
 
 class ScreenReader:
     def __init__(self, config: dict, templates: BadgeTemplates | None = None,
-                 card_identity: CardIdentity | None = None) -> None:
+                 card_identity: CardIdentity | None = None, opponent_board: OpponentBoardReader | None = None) -> None:
         self.config = config
         self.templates = templates
         self.card_identity = card_identity
+        self.opponent_board = opponent_board
 
     def identify_hand(self, image: np.ndarray, hand: tuple[HandCard, ...]) -> None:
         for card in hand:
@@ -318,9 +322,7 @@ class ScreenReader:
         )
 
     def read_lane_access(self, image: np.ndarray, turn: int | None) -> tuple[LaneState, ...]:
-        height, width = image.shape[:2]
-        if width != 631:
-            image = cv2.resize(image, (631, round(height * 631 / width)), interpolation=cv2.INTER_AREA)
+        image = board_image(image)
         hsv = cv2.cvtColor(image, cv2.COLOR_BGR2HSV)
         orange = cv2.inRange(hsv, (3, 118, 153), (27, 255, 255))
         card_badges = np.maximum(badge_scores(orange, 4), badge_scores(orange, 6))
@@ -328,23 +330,29 @@ class ScreenReader:
         for index, lane in enumerate(self.config["lanes"]):
             left, top, right, bottom = lane["location_card"]
             panel = crop(image, (left, top + 0.018, right, bottom - 0.030))
-            lines = read_text(panel, scale=3)
+            lines = read_text(panel, scale=3, fallback=location_text)
             capacity, locked = location_restrictions(lines, turn)
             location_id, title, rule = location_identity(lines)
-            count = board_card_count(image, card_badges, lane.get("my_card_slots", []))
+            count, visible = board_occupancy(image, card_badges, lane.get("my_card_slots", []))
+            enemy_cards = (
+                self.opponent_board.read_lane(image, hsv, lane.get("enemy_card_slots", []), read_text)
+                if self.opponent_board is not None else ()
+            )
             result.append(LaneState(
-                index, my_card_count=count, locked=locked, capacity=capacity,
+                index, my_card_count=count, visible_ally_slots=visible, locked=locked, capacity=capacity,
                 location_id=location_id, location_title_read=title, location_rule_read=rule,
+                card_play_restriction=LOCATION_CARD_RESTRICTIONS.get(location_id),
+                enemy_card_count=len(enemy_cards), enemy_cards=enemy_cards,
             ))
         return tuple(result)
 
     def read(self, image: np.ndarray, *, details: bool = True, final_turn_hint: int | None = None) -> ScreenState:
         ui = self.config["ui"]
         button_image = crop(image, ui["end_turn_button"])
-        button = tuple(read_text(button_image, scale=3))
+        button = tuple(read_text(button_image, scale=3, fallback=end_turn_text))
         end_turn_labels = {"END TURN", "END TURM"}
         if not end_turn_labels.intersection(button):
-            button = tuple(read_text(button_image, scale=2))
+            button = tuple(read_text(button_image, scale=2, fallback=end_turn_text))
         if not end_turn_labels.intersection(button):
             center = read_text(crop(image, (0.06, 0.14, 0.94, 0.80)))
             result = next((line.rstrip(".!") for line in center if line.rstrip(".!") in TERMINAL), None)
@@ -358,7 +366,7 @@ class ScreenReader:
         if cv2.countNonZero(bright_text) / bright_text.size < 0.08:
             return ScreenState(GamePhase.RESOLVING, button)
 
-        retreat = read_text(crop(image, ui["retreat_button"]), scale=3)
+        retreat = read_text(crop(image, ui["retreat_button"]), scale=3, fallback=retreat_text)
         if "RETREAT" not in retreat:
             return ScreenState(GamePhase.UNKNOWN, button)
 
@@ -368,7 +376,7 @@ class ScreenReader:
         if not final_turn and not any("/" in line for line in button):
             turn_lines += tuple(read_text(crop(image, ui["turn_text"]), scale=3))
             if not any("/" in line for line in turn_lines):
-                turn_lines += tuple(read_text(button_image, scale=1))
+                turn_lines += tuple(read_text(button_image, scale=1, fallback=end_turn_text))
         for line in turn_lines:
             match = re.search(r"(?<!\d)([1-9])\s*/\s*([1-9BВ])(?!\w)", line)
             if match:
@@ -410,13 +418,14 @@ class ScreenReader:
         plays = tuple(
             Play(card.slot_index, lane, card.cost, card.power, card.card_id) for card in hand
             if card.playable and (card.cost is None or card.cost <= energy)
-            for lane in available_lanes
+            for lane in available_lanes if not lanes or not lanes[lane].blocks_card(card)
         )
         remaining = 1 if final_turn else max_turn - turn + 1
         state = Observation(
             energy, remaining, margins, plays, hand_size=len(hand),
             locations=tuple(lane.location_id for lane in lanes) if lanes else (None, None, None),
             revealed_allies=sum(lane.my_card_count for lane in lanes),
+            enemy_cards=tuple(lane.enemy_cards for lane in lanes) if lanes else ((), (), ()),
         )
         return ScreenState(
             GamePhase.MY_TURN, button, turn, max_turn, state, hand, final_turn=final_turn,
