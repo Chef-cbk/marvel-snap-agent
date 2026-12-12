@@ -4,7 +4,7 @@ A macOS card placement agent for **Marvel SNAP** that reads live game state from
 
 ## Features
 
-- **Screen Reading & Vision (`src/vision/`)**: Captures the SNAP window and parses game phase, turn counter, energy, lane scores, lane access, hand cards, and card identities using OpenCV, badge templates (`config/badges.npz`), deck signatures (`config/deck_signatures.npz`), and macOS Vision OCR.
+- **Screen Reading & Vision (`src/vision/`)**: Captures the SNAP window and parses game phase, turn counter, energy, lane scores, lane access, hand cards, revealed opponent cards, and cross-turn board memory (`BoardMemory`) using OpenCV, badge templates (`config/badges.npz`), deck/opponent signatures (`config/deck_signatures.npz`, `config/opponent_signatures.npz`), and macOS Vision OCR (with offline OpenCV fallback via `config/ocr_labels.npz`).
 - **Offline Policy Training (`src/core/`)**: Trains and evaluates card placement policies on offline drills (`allocation`, `order`, and `shang-chi`) and saves checkpoints as `.npz` files under `runs/`.
 - **Live Match Control (`src/control/`)**: Watches live matches, confirms drags, handles turn transitions, and optionally queues matches using macOS Quartz mouse control.
 - **ROI Calibration & Diagnostics**: Includes `smoke_test.py` and `tools/calibrate_rois.py` for window detection, normalized coordinate grids, hand detection previews, and ROI overlay verification.
@@ -35,6 +35,9 @@ python3 snap.py train --episodes 3000 --seed 42
 
 # Train the placement order drill (saves to runs/policy-order.npz)
 python3 snap.py train --drill order --episodes 3000 --seed 42
+
+# Train the Shang-Chi opponent-targeting drill from runs/policy.npz (saves to runs/policy-opponent.npz)
+python3 snap.py train --drill shang-chi --episodes 600 --seed 42
 
 # Resume training from an existing checkpoint
 python3 snap.py train --resume --episodes 1000
@@ -153,17 +156,20 @@ python3 -m unittest discover -s tests
 ├── snap.py                    # Main CLI (train, eval, inspect, play)
 ├── smoke_test.py              # Window capture, hand preview, and drag smoke test
 ├── requirements.txt           # Python dependencies
+├── PROGRESS.md                # Development progress log, replay metrics, and next steps
 ├── config/
 │   ├── rois.yaml              # Normalized UI, lane, and hand ROI coordinates
 │   ├── badges.npz             # Badge templates for vision recognition
-│   ├── deck_signatures.npz    # Card identity signatures
+│   ├── deck_signatures.npz    # Friendly hand card identity signatures
+│   ├── opponent_signatures.npz # Opponent board art and power digit templates
+│   ├── ocr_labels.npz         # Offline OpenCV OCR templates for inspect/replay
 │   └── dino-tempo-deck.txt    # Reference deck list (Dino Tempo)
 ├── src/
 │   ├── core/                  # Game state, card effects, policy, drills, macOS window lookup
-│   ├── vision/                # Screen capture, badge/card identity matching, hand & screen reader
+│   ├── vision/                # Screen capture, OCR, badges, card/opponent readers, board memory
 │   └── control/               # Live match loop and macOS mouse input helpers
 ├── tools/
 │   └── calibrate_rois.py      # Renders ROI overlays onto screenshots
-├── tests/                     # Unit tests and vision regression fixtures
+├── tests/                     # Unit tests (agent, OCR, board memory) and vision regression fixtures
 └── assets/debug_captures/     # Sample debug screenshots and overlays
 ```
