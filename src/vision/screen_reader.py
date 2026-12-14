@@ -6,10 +6,10 @@ import re
 import cv2
 import numpy as np
 
-from src.core.effects import LOCATION_CARD_RESTRICTIONS, LOCATIONS, name_key
+from src.core.effects import LOCATION_CARD_RESTRICTIONS, LOCATIONS, location_bonuses, name_key
 from src.core.policy import Observation, Play
 from src.core.state import GamePhase, HandCard, LaneState
-from src.vision.badges import BadgeTemplates
+from src.vision.badges import BadgeTemplates, gold_power_ink, green_power_ink, has_white_power_ink
 from src.vision.card_identity import CardIdentity, read_card_name
 from src.vision.ocr import end_turn_text, location_text, read_text, retreat_text
 from src.vision.opponent_board import OpponentBoardReader
@@ -83,17 +83,29 @@ def read_hand(
         return score if np.count_nonzero(center > 100) >= 3 else score * 0.98
 
     centers: list[tuple[int, int]] = []
-    peaks = badge_peaks(cost_scores, 8, 0.32)
-    for _, x, y in sorted(peaks, key=cost_peak_score, reverse=True):
-        if 0.135 * width <= x0 + x <= 0.84 * width and 8 <= y < cost_mask.shape[0] - 8:
-            if all(abs(x - cx) > width * 0.060 for cx, _ in centers):
-                centers.append((x, y))
+    peaks = [
+        (score, x, y) for score, x, y in badge_peaks(cost_scores, 8, 0.30)
+        if 0.135 * width <= x0 + x <= 0.84 * width and 8 <= y < cost_mask.shape[0] - 8
+    ]
+    for score, x, y in sorted(peaks, key=cost_peak_score, reverse=True):
+        if score > 0.32 and all(abs(x - cx) > width * 0.060 for cx, _ in centers):
+            centers.append((x, y))
     centers.sort()
     if not 1 <= len(centers) <= 7:
         return ()
 
     gaps = [rx - lx for (lx, _), (rx, _) in zip(centers, centers[1:]) if rx - lx < width * 0.18]
     gap = float(np.median(gaps)) if gaps else width * 0.144
+    # A crowded Cost badge can be faint. Only accept a weaker peak if it
+    # fills a double gap in an otherwise evenly spaced full hand.
+    if len(centers) == 6 and len(gaps) == 4 and all(abs(g - gap) <= 6 for g in gaps):
+        (lx, ly), (rx, ry) = max(zip(centers, centers[1:]), key=lambda pair: pair[1][0] - pair[0][0])
+        if abs(rx - lx - 2 * gap) <= 6:
+            for _, x, y in peaks:
+                if abs(x - (lx + rx) / 2) <= 6 and abs(y - (ly + ry) / 2) <= 6:
+                    centers.append((x, y))
+                    centers.sort()
+                    break
     badge_spacing = float(np.clip(gap * 0.75, width * 0.060, width * 0.115))
     radius = round(np.clip(gap * 0.108, 6, 10))
     orange = cv2.inRange(hsv, (4, 125, 190), (22, 255, 255))
@@ -115,6 +127,16 @@ def read_hand(
         px, py = expected_x, cy
         if peak.size:
             dy, dx = np.unravel_index(peak.argmax(), peak.shape)
+            # In a fanned hand the Power badge tilts up on the left and
+            # down on the right. Orange art on the opposite side can win narrowly.
+            left_half = x0 + expected_x < width / 2
+            offset = top_y + int(dy) - cy
+            if (offset if left_half else -offset) > radius / 2:
+                start, stop = (0, cy - top_y + 1) if left_half else (cy - top_y, len(peak))
+                aligned = peak[start:stop]
+                ay, ax = np.unravel_index(aligned.argmax(), aligned.shape)
+                if aligned[ay, ax] >= max(0.32, 0.9 * peak[dy, dx]):
+                    dy, dx = start + ay, ax
             if peak[dy, dx] >= 0.32:
                 px, py = badge_center(power_mask, search_x + int(dx), top_y + int(dy), radius)
         cards.append(hand_card(image, slot, x0 + cx, y0 + cy, x0 + px, y0 + py, radius, playable,
@@ -152,13 +174,30 @@ def badge_number(image: np.ndarray, x: float, y: float, radius: int, name: str, 
     margin = radius + 2
     badge = image[max(0, y - margin):min(h, y + margin + 1), max(0, x - margin):min(w, x + margin + 1)]
     if templates is not None:
-        value = templates.read(badge, name)
+        # Tilted hands can put the baseline below the usual square. Keep the
+        # horizontal padding small to avoid the next card's Cost badge.
+        wider = None
+        dx, dy = margin + 2, margin + 6
+        if name == "power" and templates.lane_digits is not None and dy <= y < h - dy and dx <= x < w - dx:
+            wider = image[y - dy:y + dy + 1, x - dx:x + dx + 1]
+        value = templates.read(badge, name, wider=wider)
         if value is not None:
             return value
+        # A cropped OCR retry can turn a partially covered 20 into a confident 0.
+        if use_ocr and name == "power" and templates.lane_digits is not None and badge.size:
+            shield = badge if wider is None else wider
+            if (gold_power_ink(shield, allow_partial=True) is not None or green_power_ink(shield) is not None
+                    or has_white_power_ink(shield)):
+                return None
     return number(badge, low, high, scale=4) if use_ocr else None
 
 
 LaneScore = tuple[int | None, int | None]
+
+
+def wide_score_crop(image: np.ndarray, box: list[float]) -> np.ndarray:
+    left, top, right, bottom = box
+    return crop(image, (max(0, left - 0.005), top, min(1, right + 0.005), bottom))
 
 
 LOCATION_NAMES = {name_key(location.name): key for key, location in LOCATIONS.items()}
@@ -191,6 +230,12 @@ def location_identity(lines: list[str]) -> tuple[str | None, str | None, str | N
         location_id = "cloning_vats"
     if key in {"THIEWISKELIAN", "THEWISKELIAN"} and rule_key == "FILLEACHPLAYERSHANDWITHRANDOMCARDS":
         location_id = "the_triskelion"
+    if key == "SAVAGELAAD" and rule_key == "ADDTWORAPTORSONEACHSIDEOFTHISLOCATION":
+        location_id = "savage_land"
+    if key == "BAXTARBUILDING" and re.search(r"\+\s*4\b", rule) and re.fullmatch(
+        r"WH[OD]EVERISWINNINGTHISLOCATIONGETS4POWERA[TR]THEOTHERS", rule_key
+    ):
+        location_id = "baxter_building"
     return location_id, title, rule or None
 
 
@@ -311,15 +356,14 @@ class ScreenReader:
                     card.card_id = read_card_name(read_text(raised_nameplate, scale=3))
 
     def read_lane_scores(self, image: np.ndarray) -> tuple[LaneScore, ...]:
-        if self.templates is None:
+        templates = self.templates
+        if templates is None:
             return ((None, None),) * len(self.config["lanes"])
-        return tuple(
-            (
-                self.templates.read_lane_score(crop(image, lane["my_power"])),
-                self.templates.read_lane_score(crop(image, lane["enemy_power"])),
-            )
-            for lane in self.config["lanes"]
-        )
+
+        def score(box: list[float]) -> int | None:
+            return templates.read_lane_score(crop(image, box), wider=wide_score_crop(image, box))
+
+        return tuple((score(lane["my_power"]), score(lane["enemy_power"])) for lane in self.config["lanes"])
 
     def read_lane_access(self, image: np.ndarray, turn: int | None) -> tuple[LaneState, ...]:
         image = board_image(image)
@@ -421,10 +465,12 @@ class ScreenReader:
             for lane in available_lanes if not lanes or not lanes[lane].blocks_card(card)
         )
         remaining = 1 if final_turn else max_turn - turn + 1
+        locations = tuple(lane.location_id for lane in lanes) if lanes else (None, None, None)
         state = Observation(
             energy, remaining, margins, plays, hand_size=len(hand),
-            locations=tuple(lane.location_id for lane in lanes) if lanes else (None, None, None),
+            locations=locations, location_bonuses=location_bonuses(locations, lane_scores),
             revealed_allies=sum(lane.my_card_count for lane in lanes),
+            occupied_by_lane=tuple(lane.my_card_count for lane in lanes) if lanes else None,
             enemy_cards=tuple(lane.enemy_cards for lane in lanes) if lanes else ((), (), ()),
         )
         return ScreenState(

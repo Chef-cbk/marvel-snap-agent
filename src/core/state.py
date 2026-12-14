@@ -49,6 +49,8 @@ class RevealedCard:
     track_id: int | None = None
     remembered_name: bool = False
     rechecked_badge: bool = False
+    copied_from_track_id: int | None = None
+    generated_by_location_id: str | None = None
 
 
 @dataclass
@@ -65,8 +67,8 @@ class LaneState:
     location_rule_read: str | None = None
     card_play_restriction: CardPlayRestriction | None = None
     enemy_cards: tuple[RevealedCard, ...] = ()
-    # Slots with visible artwork include this turn's staged plays. Only
-    # confirmed cards still visible on a later turn enter my_cards.
+    # Visible artwork includes staged plays. my_cards contains confirmed
+    # revealed cards, verified copies and location tokens.
     visible_ally_slots: tuple[int, ...] = ()
     my_cards: tuple[RevealedCard, ...] = ()
 

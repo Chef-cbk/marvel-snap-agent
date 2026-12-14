@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import re
+from typing import Literal
 
 from src.core.state import CardPlayRestriction
 
@@ -19,6 +20,8 @@ class Effect:
 class Subject:
     name: str
     effect: Effect
+    token_id: str | None = None
+    tokens_each_lane: bool = False
 
 
 # Dino Tempo. Current Cost and Power come from live badges.
@@ -120,7 +123,13 @@ LOCATIONS = {
     "sinister_london": Subject("Sinister London", Effect("after_play", "copy_to_other_lane", "Copy a card played here to another location.")),
     "wakandan_embassy": Subject("Wakandan Embassy", Effect("on_flip", "buff_hands", "Add +2 Power to cards in both players' hands.", 2)),
     "stark_tower": Subject("Stark Tower", Effect("end_turn", "buff_location_cards", "All cards here gain +2 Power after turn 5.", 2, 5)),
-    "central_park": Subject("Central Park", Effect("on_flip", "add_tokens", "Add a Squirrel to each location.", 1)),
+    "central_park": Subject("Central Park", Effect("on_flip", "add_tokens", "Add a Squirrel to each location.", 1),
+                            token_id="squirrel", tokens_each_lane=True),
+    "savage_land": Subject("Savage Land", Effect("on_flip", "add_tokens", "Add two Raptors to each side here.", 2),
+                           token_id="raptor"),
+    "baxter_building": Subject("Baxter Building", Effect(
+        "continuous", "buff_other_lanes_if_winning", "The leader here gets +4 Power at each other location.", 4,
+    )),
     "hotel_inferno": Subject("Hotel Inferno", Effect("after_play", "banish_enemy_deck_top", "Cards played here this turn banish the top card from the opponent's deck.")),
     "muir_island": Subject("Muir Island", Effect("end_turn", "buff_location_cards", "Cards here gain +1 Power each turn.", 1)),
     "time_theater": Subject("Time Theater", Effect("on_flip", "copy_last_draw", "Your next draw becomes a copy of the card you drew last.")),
@@ -129,6 +138,7 @@ LOCATIONS = {
     "stark_island": Subject("Stark Island", Effect("end_turn", "discount_hand_cards", "Reduce the Cost of a card in each hand by 1 each turn.", -1)),
     "cloning_vats": Subject("Cloning Vats", Effect("after_play", "copy_play_to_hand", "After you play a card here, add a copy to your hand.", limit=1)),
     "elysium": Subject("Elysium", Effect("continuous", "discount_hand_cards", "All cards cost 1 less for both players.", -1)),
+    "necrosha": Subject("Necrosha", Effect("continuous", "drain_location_power", "Cards here have -2 Power.", -2)),
     "sewer_system": Subject("Sewer System", Effect("continuous", "drain_location_power", "Cards here have -1 Power.", -1)),
     "the_triskelion": Subject("The Triskelion", Effect("on_flip", "fill_hands", "Fill each player's hand with random cards.")),
     "jotunheim": Subject("Jotunheim", Effect("end_turn", "drain_location_power", "Cards here lose 1 Power at the end of each turn.", -1)),
@@ -146,6 +156,37 @@ LOCATION_CARD_RESTRICTIONS = {
     for location_id, location in LOCATIONS.items()
     if location.effect.kind in RESTRICTED_EFFECTS
 }
+
+
+@dataclass(frozen=True)
+class LocationBonus:
+    location_id: str
+    source_lane: int
+    target_lanes: tuple[int, ...]
+    leader: Literal["mine", "enemy", "tie"] | None
+    power_per_lane: int | None
+
+
+def location_bonuses(
+    locations: tuple[str | None, ...], scores: tuple[tuple[int | None, int | None], ...],
+) -> tuple[LocationBonus, ...]:
+    """Describe bonuses already included in displayed scores, using only numeric leads."""
+    bonuses = []
+    for source, location_id in enumerate(locations):
+        location = LOCATIONS.get(location_id)
+        if location is None or location.effect.kind != "buff_other_lanes_if_winning":
+            continue
+        targets = tuple(i for i in range(len(locations)) if i != source)
+        mine, enemy = scores[source] if source < len(scores) else (None, None)
+        if mine is None or enemy is None:
+            leader, power = None, None
+        elif mine == enemy:
+            leader, power = "tie", 0
+        else:
+            leader = "mine" if mine > enemy else "enemy"
+            power = location.effect.amount
+        bonuses.append(LocationBonus(location_id, source, targets, leader, power))
+    return tuple(bonuses)
 
 
 def name_key(name: str) -> str:

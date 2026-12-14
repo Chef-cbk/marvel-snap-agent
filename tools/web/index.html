@@ -1,0 +1,88 @@
+<!doctype html>
+<html lang="th">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>SNAP Control</title>
+  <link rel="stylesheet" href="/app.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+<header><nav>
+  <div class="brand"><svg width="35" height="35" viewBox="0 0 36 36" aria-hidden="true">
+    <rect width="36" height="36" rx="10" fill="#172742"/>
+    <path d="M9 10L23 6L29 22L15 27Z" fill="#7ee6bd"/>
+    <rect x="7" y="11" width="15" height="19" rx="3" fill="#fff" stroke="#172742" stroke-width="2" transform="rotate(-10 14 21)"/>
+    <path d="M16 13L10 22H14L13 27L19 18H15Z" fill="#182639"/>
+  </svg> SNAP <span>Control</span></div>
+  <div class="connection" id="connection" role="status">กำลังเชื่อมต่อ</div>
+</nav></header>
+<main>
+  <section class="grid top">
+    <div class="hero">
+      <svg class="deck" viewBox="0 0 340 310" aria-hidden="true">
+        <defs>
+          <linearGradient id="violet" x2=".8" y2="1"><stop stop-color="#beadff"/><stop offset="1" stop-color="#5844be"/></linearGradient>
+          <linearGradient id="mint" x2=".4" y2="1"><stop stop-color="#adffe0"/><stop offset="1" stop-color="#1ab8a3"/></linearGradient>
+          <pattern id="dots" width="7" height="7" patternUnits="userSpaceOnUse"><circle cx="2" cy="2" r="1.4" fill="#122447" opacity=".3"/></pattern>
+        </defs>
+        <g transform="rotate(23 182 164)">
+          <rect x="118" y="50" width="145" height="207" rx="15" stroke="#d2c9ff" stroke-width="3" fill="url(#violet)"/>
+          <rect x="126" y="58" width="129" height="191" rx="10" fill="url(#dots)" stroke="#382b75" stroke-width="2"/>
+          <path fill="#e6ddff" d="M210 73L151 162H188L169 225L236 129H195Z"/>
+        </g>
+        <g transform="rotate(-12 139 160)">
+          <rect x="64" y="44" width="152" height="217" rx="15" fill="#14263a" stroke="#adffe0" stroke-width="3"/>
+          <rect x="71" y="51" width="138" height="203" rx="10" fill="url(#mint)"/>
+          <circle cx="135" cy="138" r="60" fill="#dbffed" opacity=".68"/>
+          <path fill="url(#dots)" d="M71 53H209V253H71Z"/>
+          <path fill="#132941" d="M71 239V155L81 168L79 143L92 151L88 130L102 134L99 115L112 118L109 100L123 105L139 93L175 96L202 116L194 136L143 127L158 150L188 152L180 166L149 165L132 151L137 171L170 194L158 207L148 194L133 193L148 221L135 253H81Z"/>
+          <path fill="#f8f4dd" d="M152 109L165 112L159 118Z M151 129L156 140L161 131L167 142L173 132L179 143L185 134Z M161 152L165 145L168 152L174 146L177 152Z"/>
+          <path stroke="#56dfb8" stroke-width="3" fill="none" d="M83 213L105 179L104 193L119 177M94 227L111 204"/>
+          <path stroke="#15253d" stroke-width="3" fill="none" d="M85 66H103M85 73H96M179 240H195M184 233H195"/>
+        </g>
+        <path fill="#d8fff4" d="M265 24L269 40L285 44L269 48L265 64L261 48L245 44L261 40Z M29 197L32 207L42 210L32 213L29 223L26 213L16 210L26 207Z M274 218L277 228L287 231L277 234L274 244L271 234L261 231L271 228Z"/>
+      </svg>
+      <div class="copy">
+        <div class="eyebrow">DINO TEMPO <span>·</span> OPPONENT POLICY</div>
+        <h1 id="headline">กำลังตรวจระบบ</h1>
+        <p id="hint">เปิด SNAP ไว้ที่หน้า Main แล้วเลือกเด็คและโหมดในเกม</p>
+        <button id="action" disabled>
+          <svg viewBox="0 0 18 18" width="18" height="18" aria-hidden="true"><path id="actionIcon" fill="currentColor" d="M4 2L16 9L4 16Z"/></svg>
+          <span id="label">เล่น 1 แมตช์</span>
+        </button>
+        <small id="note">ถ้าเลือก Ranked ผลการเล่นจะมีผลต่อ Cube</small>
+      </div>
+    </div>
+    <aside class="panel checks">
+      <div class="heading"><h2>ความพร้อม</h2><span id="count">– / 4</span></div>
+      <ul>
+        <li>หน้าต่าง SNAP <span id="window">รอตรวจ</span></li>
+        <li>การอ่านหน้าจอ <span id="screen">รอตรวจ</span></li>
+        <li>การควบคุมเมาส์ <span id="mouse">รอตรวจ</span></li>
+        <li>โมเดล <b>policy-opponent</b><span id="model">รอตรวจ</span></li>
+      </ul>
+    </aside>
+  </section>
+  <div role="alert" id="message" hidden></div>
+  <div class="heading history">
+    <h2 id="historyTitle">บันทึกแมตช์</h2>
+    <select id="match" aria-label="เลือกแมตช์ตามวันและเวลา" disabled><option>รอข้อมูล</option></select>
+  </div>
+  <section class="grid bottom" id="details" hidden>
+    <div class="panel summary">
+      <div class="heading"><div class="outcome" id="result"></div><span id="cubes"></span></div>
+      <div class="caption" id="turn"></div>
+      <div id="lanes"></div>
+      <div class="legend"><span>เรา</span><span>คู่แข่ง</span></div>
+    </div>
+    <div class="panel timeline">
+      <div class="heading"><h3>การ์ดที่ลงสำเร็จ</h3><span id="total"></span></div>
+      <div id="plays"></div>
+    </div>
+  </section>
+  <div id="empty" class="panel" hidden>ยังไม่มีบันทึกแมตช์ เมื่อบอตเริ่มเล่น ผลจะแสดงที่นี่</div>
+  <footer>เปิด Terminal ไว้ระหว่างใช้งาน · ปิดแท็บนี้แล้วบอตยังทำงานต่อได้ · กด Ctrl+C ใน Terminal เพื่อปิดเซิร์ฟเวอร์</footer>
+</main>
+</body>
+</html>

@@ -12,9 +12,10 @@ import numpy as np
 import yaml
 
 from src.control.live import lane_access_record, play_match
-from src.core.policy import Observation, Play, has_high_power_target
+from src.core.policy import Observation, Play, action_projections, has_high_power_target
 from src.core.state import GamePhase, HandCard, LaneState, RevealedCard
 from src.core.window import WindowRect
+from src.vision.badges import BadgeTemplates
 from src.vision.board_memory import BoardMemory
 from src.vision.card_identity import CardIdentity
 from src.vision.opponent_board import OpponentBoardReader
@@ -39,7 +40,10 @@ class BoardMemoryTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         config = yaml.safe_load((ROOT / "config/rois.yaml").read_text())
-        cls.reader = ScreenReader(config, opponent_board=OpponentBoardReader(ROOT / "config/opponent_signatures.npz"))
+        cls.reader = ScreenReader(
+            config, BadgeTemplates(ROOT / "config/badges.npz"),
+            opponent_board=OpponentBoardReader(ROOT / "config/opponent_signatures.npz"),
+        )
         areas = [lane["enemy_cards_area"] for lane in config["lanes"]]
         x = round(min(area[0] for area in areas) * 631)
         y = round(min(area[1] for area in areas) * 936)
@@ -59,6 +63,19 @@ class BoardMemoryTests(unittest.TestCase):
             frame = np.zeros((936, 631, 3), dtype=np.uint8)
             frame[510:697, x:x + strip.shape[1]] = strip
             cls.friendly.append(frame)
+
+        def friendly_boards(filename, count):
+            for strip in np.hsplit(cv2.imread(str(FIXTURES / filename)), count):
+                frame = np.zeros((936, 631, 3), dtype=np.uint8)
+                frame[389:697, 78:78 + strip.shape[1]] = strip
+                yield frame
+
+        # dAjFvP 007–011, including the location titles and all friendly slots.
+        cls.copies = list(friendly_boards("ally-copies.png", 5))
+        # dAjFvP 006 followed by hwELqM 002–003.
+        cls.park = list(friendly_boards("central-park.png", 3))
+        # EM6XAl left lane, decisions 001–003 and 005–007.
+        cls.savage = list(friendly_boards("savage-land.png", 6))
 
     def setUp(self):
         self.memory = BoardMemory(self.reader)
@@ -109,8 +126,289 @@ class BoardMemoryTests(unittest.TestCase):
         tracked = self.memory.update(last, final)
         ally, = tracked.observation.my_cards[2]
         self.assertEqual((ally.card_id, ally.slot_index), ("devil_dinosaur", 0))
-        self.assertIsNone(ally.power)
+        self.assertEqual(ally.power, 14)
         self.assertEqual(self.memory.update(last, final).observation.my_cards[2], (ally,))
+
+    @patch("src.vision.ocr._retry_at", float("inf"))
+    def test_savage_land_opening_pair_keeps_ids_through_plays_and_power_changes(self):
+        opening, first, second, third, placed, fourth = self.savage
+        state = self.allies(opening, 1)
+        lane = state.lanes[0]
+        self.assertEqual((lane.location_id, lane.my_card_count), ("savage_land", 2))
+        pair = lane.my_cards
+        self.assertEqual([(c.slot_index, c.card_id) for c in pair], [(0, "raptor"), (1, "raptor")])
+        self.assertNotEqual(pair[0].track_id, pair[1].track_id)
+        for i, (card, record) in enumerate(zip(pair, lane_access_record(state.lanes)[0]["my_cards"], strict=True)):
+            self.assertIsNotNone(card.track_id)
+            self.assertEqual((card.power, record["power"]), (1, 1))
+            self.assertEqual(record["generated_by_location_id"], "savage_land")
+            self.assertEqual((record["name"], record["slot"], record["track_id"]), ("Raptor", i + 1, card.track_id))
+            self.assertNotIn("copied_from_track_id", record)
+
+        iceman = Play(2, 0, 1, 2, "iceman")
+        ironheart = Play(2, 0, 3, 0, "ironheart")
+        for frame, turn, staged, occupied in (
+            (opening, 1, (), 2), (first, 1, (iceman,), 3), (second, 2, (), 3),
+            (third, 3, (), 3), (placed, 3, (ironheart,), 4), (fourth, 4, (), 4),
+        ):
+            lane = self.allies(frame, turn, staged).lanes[0]
+            expected = (pair[0], replace(pair[1], power=4 if turn == 4 else 1))
+            self.assertEqual(lane.my_cards[:2], expected)
+            # The Raptor nameplate obscures the top of Iceman's 2 in the back row.
+            if turn >= 2:
+                self.assertEqual(lane.my_cards[2].power, 2)
+            self.assertEqual(lane.my_card_count, occupied)
+            self.assertEqual(lane.block_reason, "full" if occupied == 4 else None)
+        self.assertEqual([c.card_id for c in lane.my_cards], ["raptor", "raptor", "iceman", "ironheart"])
+        self.assertEqual([c.power for c in lane.my_cards], [1, 4, 2, 0])
+        self.assertEqual([c["power"] for c in lane_access_record((lane,))[0]["my_cards"]], [1, 4, 2, 0])
+        self.assertEqual(len({c.track_id for c in lane.my_cards}), 4)
+
+    @patch("src.vision.ocr._retry_at", float("inf"))
+    def test_unreadable_friendly_power_clears_without_losing_identity(self):
+        opening = self.savage[0]
+        original = self.allies(opening, 1).lanes[0].my_cards
+        unreadable = opening.copy()
+        unreadable[536:555, 201:222] = (48, 110, 238)
+        lane = self.allies(unreadable, 1).lanes[0]
+        self.assertEqual(lane.my_cards, (original[0], replace(original[1], power=None)))
+        self.assertIsNone(lane_access_record((lane,))[0]["my_cards"][1]["power"])
+        self.assertEqual(self.allies(opening, 1).lanes[0].my_cards, original)
+
+    @patch("src.vision.ocr._retry_at", float("inf"))
+    def test_friendly_power_keeps_the_sign_on_a_changed_shield(self):
+        opening = self.savage[0]
+        original = self.allies(opening, 1).lanes[0].my_cards
+        # Transfer the captured -1 and +1 Morbius shields onto the same Raptor.
+        for source, value in ((self.power[1], -1), (self.power[2], 1)):
+            changed = opening.copy()
+            changed[533:557, 199:223] = source[289:313, 202:226]
+            lane = self.allies(changed, 2).lanes[0]
+            self.assertEqual(lane.my_cards, (original[0], replace(original[1], power=value)))
+
+    def test_overlapping_power_requires_a_shield_and_a_unique_value(self):
+        # Iceman's shield underneath the front row in EM6XAl decision 003.
+        frame = self.savage[2]
+        hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
+        templates = self.reader.templates
+        self.assertEqual(templates.read_ally_shield(frame, hsv, 152, 626), 2)
+        self.assertIsNone(templates.read_ally_shield(frame, np.zeros_like(hsv), 152, 626))
+        competing = [(4, mask) for label, mask in templates.ally_power if label == 2]
+        with patch.object(templates, "ally_power", templates.ally_power + competing):
+            self.assertIsNone(templates.read_ally_shield(frame, hsv, 152, 626))
+        with patch.object(self.reader, "templates", None):
+            self.assertIsNone(self.memory._ally_power(frame, 0, 2))
+
+    @patch("src.vision.ocr._retry_at", float("inf"))
+    def test_savage_land_requires_both_raptors_in_the_location_lane(self):
+        opening = self.savage[0]
+        missing = opening.copy()
+        missing[532:620, 155:221] = 0
+        wrong = opening.copy()
+        wrong[532:620, 155:221] = self.park[1][532:620, 94:160]
+        elsewhere = opening.copy()
+        elsewhere[532:620, 410:536] = opening[532:620, 94:220]
+        state = self.allies(elsewhere, 1)
+        self.assertEqual(state.lanes[2].visible_ally_slots, (0, 1))
+        self.assertEqual([len(l.my_cards) for l in state.lanes], [2, 0, 0])
+        self.memory.reset()
+        elsewhere[390:513, 401:533] = opening[390:513, 92:224]
+        elsewhere[390:513, 92:224] = 0
+        state = self.allies(elsewhere, 1)
+        self.assertEqual([len(l.my_cards) for l in state.lanes], [0, 0, 2])
+        for frame, count in ((missing, 1), (wrong, 2), (self.savage[1], 3)):
+            self.memory.reset()
+            state = self.allies(frame, 1)
+            self.assertEqual(state.lanes[0].my_card_count, count)
+            self.assertEqual(state.observation.my_cards, ((), (), ()))
+            self.assertEqual(self.allies(opening, 2).observation.my_cards, ((), (), ()))
+
+    @patch("src.vision.ocr._retry_at", float("inf"))
+    def test_raptor_art_requires_a_confirmed_opening_or_new_reveal(self):
+        opening = self.savage[0]
+        hidden = opening.copy()
+        hidden[390:513, 92:224] = 0
+        for frame, turn, staged in (
+            (hidden, 1, ()), (opening, 2, ()), (opening, 1, (Play(0, 1, 1, 2, "iceman"),)),
+            (self.park[2], 1, ()),
+        ):
+            self.memory.reset()
+            self.assertEqual(self.allies(frame, turn, staged).observation.my_cards, ((), (), ()))
+        self.memory.reset()
+        self.allies(np.zeros_like(opening), 1)
+        tracked = self.allies(opening, 2)
+        self.assertEqual([c.card_id for c in tracked.lanes[0].my_cards], ["raptor", "raptor"])
+        self.assertEqual(self.allies(hidden, 3).observation.my_cards, tracked.observation.my_cards)
+
+    @patch("src.vision.ocr._retry_at", float("inf"))
+    def test_central_park_tracks_only_newly_visible_squirrels_in_each_lane(self):
+        for turn, before, after, slots, counts in (
+            (1, self.park[1], self.park[2], (1, 0, 0), (2, 1, 1)),
+            (3, self.park[0], self.copies[0], (1, 2, 0), (2, 3, 1)),
+        ):
+            with self.subTest(turn=turn):
+                self.memory.reset()
+                self.allies(before, turn)
+                state = self.allies(after, turn + 1)
+                self.assertEqual(state.lanes[1].location_id, "central_park")
+                self.assertEqual(tuple(l.my_card_count for l in state.lanes), counts)
+                self.assertEqual(state.observation.staged, ())
+                tokens = [c for lane in state.lanes for c in lane.my_cards]
+                self.assertEqual(tuple(c.slot_index for c in tokens), slots)
+                self.assertEqual(len({c.track_id for c in tokens}), 3)
+                for token in tokens:
+                    self.assertEqual((token.card_id, token.generated_by_location_id), ("squirrel", "central_park"))
+                    self.assertIsNotNone(token.track_id)
+                    self.assertIsNone(token.copied_from_track_id)
+                    self.assertEqual(token.power, 1)
+                for lane, slot in zip(lane_access_record(state.lanes), slots, strict=True):
+                    record, = lane["my_cards"]
+                    self.assertEqual((record["name"], record["slot"]), ("Squirrel", slot + 1))
+                    self.assertEqual(record["generated_by_location_id"], "central_park")
+                    self.assertNotIn("copied_from_track_id", record)
+                again = self.allies(after, turn + 1)
+                self.assertEqual(again.observation.my_cards, state.observation.my_cards)
+
+    @patch("src.vision.ocr._retry_at", float("inf"))
+    def test_central_park_does_not_guess_missing_wrong_or_ambiguous_art(self):
+        before, after = self.park[1:]
+        # Remove the left token and replace the middle one with Iceman.
+        partial = after.copy()
+        partial[532:620, 155:221] = 0
+        partial[523:611, 254:320] = before[532:620, 94:160]
+        self.allies(before, 1)
+        state = self.allies(partial, 2)
+        self.assertEqual([l.my_card_count for l in state.lanes], [1, 1, 1])
+        self.assertEqual([len(l.my_cards) for l in state.lanes], [0, 0, 1])
+        self.assertEqual(state.lanes[2].my_cards[0].card_id, "squirrel")
+        # A later slot increase while the location stays open is not another flip.
+        later = self.allies(after, 3)
+        self.assertEqual(later.observation.my_cards, state.observation.my_cards)
+
+        self.memory.reset()
+        ambiguous = after.copy()
+        ambiguous[532:620, 470:536] = after[532:620, 413:479]
+        self.allies(before, 1)
+        state = self.allies(ambiguous, 2)
+        self.assertEqual(state.lanes[2].visible_ally_slots, (0, 1))
+        self.assertEqual([len(l.my_cards) for l in state.lanes], [1, 1, 0])
+
+    @patch("src.vision.ocr._retry_at", float("inf"))
+    def test_squirrel_art_alone_does_not_prove_a_location_spawn(self):
+        before, after = self.park[1:]
+        hidden = after.copy()
+        hidden[390:513, 252:379] = 0
+        self.allies(before, 1)
+        state = self.allies(hidden, 2)
+        self.assertIsNone(state.lanes[1].location_id)
+        self.assertEqual(state.observation.my_cards, ((), (), ()))
+        self.assertEqual(self.allies(after, 3).observation.my_cards, ((), (), ()))
+        self.memory.reset()
+        self.assertEqual(self.allies(after, 2).observation.my_cards, ((), (), ()))
+
+    @patch("src.vision.ocr._retry_at", float("inf"))
+    def test_sinister_london_copies_keep_separate_ids_and_sources(self):
+        before, placed, revealed, next_play, final = self.copies
+        self.allies(before, 4)
+        pending = self.allies(placed, 4, (Play(1, 2, 4, 5, "moon_girl"),))
+        self.assertEqual(pending.lanes[2].location_id, "sinister_london")
+        self.assertEqual(pending.observation.my_cards, ((), (), ()))
+        first = self.allies(revealed, 5)
+        moon_copy, = first.lanes[1].my_cards
+        moon, = first.lanes[2].my_cards
+        self.assertEqual((moon_copy.card_id, moon_copy.slot_index), ("moon_girl", 3))
+        self.assertEqual(moon_copy.copied_from_track_id, moon.track_id)
+        staged = self.allies(next_play, 5, (Play(3, 2, 5, 20, "devil_dinosaur"),))
+        self.assertEqual(staged.observation.my_cards, first.observation.my_cards)
+
+        state = self.allies(final, 6)
+        dino_copy, = state.lanes[0].my_cards
+        dino = state.lanes[2].my_cards[1]
+        self.assertEqual((dino_copy.card_id, dino_copy.slot_index), ("devil_dinosaur", 2))
+        self.assertEqual(dino_copy.copied_from_track_id, dino.track_id)
+        self.assertEqual((dino_copy.power, dino.power), (22, 22))
+        self.assertEqual(state.observation.my_cards, ((dino_copy,), (moon_copy,), (moon, dino)))
+        okoye = Play(6, 2, 2, 3, "okoye")
+        turn = replace(state.observation, hand_size=7, margins=(1, -6, 0), plays=(okoye,))
+        projected = action_projections(turn)[1][okoye]
+        self.assertEqual(projected.dinosaur.revealed_power_change, (-2, 0, -2))
+        self.assertEqual(projected.projected_margins, (-1, -6, 1))
+        self.assertEqual(len({c.track_id for lane in state.lanes for c in lane.my_cards}), 4)
+        self.assertEqual([lane.my_card_count for lane in state.lanes], [3, 4, 3])
+        self.assertEqual(self.allies(final, 6).observation.my_cards, state.observation.my_cards)
+        left, middle, right = lane_access_record(state.lanes)
+        self.assertEqual(left["my_cards"][0]["copied_from_track_id"], dino.track_id)
+        self.assertEqual(middle["my_cards"][0]["copied_from_track_id"], moon.track_id)
+        self.assertTrue(all("copied_from_track_id" not in c for c in right["my_cards"]))
+        # Replace only the copy's shield with the 14 from the 3gZvvb capture.
+        changed = final.copy()
+        changed[611:635, 140:164] = self.friendly[-1][530:554, 457:481]
+        updated = self.allies(changed, 6)
+        self.assertEqual(updated.lanes[0].my_cards, (replace(dino_copy, power=14),))
+        self.assertEqual(updated.lanes[2].my_cards, (moon, dino))
+
+    @patch("src.vision.ocr._retry_at", float("inf"))
+    def test_copy_requires_location_confirmation_and_unique_matching_art(self):
+        before, placed, revealed, _, final = self.copies
+        play = Play(1, 2, 4, 5, "moon_girl")
+        hidden = placed.copy()
+        hidden[390:514, 406:535] = 0
+        other = revealed.copy()
+        other[601:683, 312:372] = final[615:697, 97:157]
+        ambiguous = revealed.copy()
+        ambiguous[615:697, 97:157] = revealed[601:683, 312:372]
+        for case, previous, plays, current in (
+            ("unknown location at placement", hidden, (play,), revealed),
+            ("unconfirmed play", placed, (), revealed),
+            ("different artwork", placed, (play,), other),
+            ("two destinations", placed, (play,), ambiguous),
+        ):
+            with self.subTest(case=case):
+                self.memory.reset()
+                self.allies(before, 4)
+                self.allies(previous, 4, plays)
+                state = self.allies(current, 5)
+                self.assertIn(3, state.lanes[1].visible_ally_slots)
+                self.assertEqual(state.observation.my_cards[:2], ((), ()))
+                self.assertEqual(len(state.observation.my_cards[2]), len(plays))
+
+    @patch("src.vision.ocr._retry_at", float("inf"))
+    def test_disappearing_original_moves_instead_of_creating_a_copy(self):
+        before, placed, revealed = self.copies[:3]
+        self.allies(before, 4)
+        self.allies(placed, 4, (Play(1, 2, 4, 5, "moon_girl"),))
+        moved = revealed.copy()
+        moved[530:620, 473:550] = 0
+        state = self.allies(moved, 5)
+        moon, = state.lanes[1].my_cards
+        self.assertEqual((moon.card_id, moon.track_id, moon.copied_from_track_id), ("moon_girl", 1, None))
+        self.assertEqual(state.lanes[2].my_cards, ())
+        # If a similar card appears later in the same turn, it has no confirmed source.
+        self.assertEqual(self.allies(revealed, 5).observation.my_cards, state.observation.my_cards)
+
+    @patch("src.vision.ocr._retry_at", float("inf"))
+    def test_copied_armor_keeps_protecting_its_lane_after_the_original_leaves(self):
+        # Simulate Armor on Sinister London with the captured Armor artwork.
+        before = self.copies[0]
+        armor = self.friendly[1][617:697, 154:214]
+        placed = before.copy()
+        placed[536:616, 471:531] = armor
+        revealed = placed.copy()
+        revealed[618:698, 98:158] = armor
+        remaining = before.copy()
+        remaining[618:698, 98:158] = armor
+        self.allies(before, 4)
+        self.allies(placed, 4, (Play(0, 2, 2, 3, "armor"),))
+        both = self.allies(revealed, 5)
+        copy, = both.lanes[0].my_cards
+        original, = both.lanes[2].my_cards
+        self.assertEqual(copy.copied_from_track_id, original.track_id)
+        only_copy = self.allies(remaining, 6)
+        self.assertEqual(only_copy.observation.my_cards, ((copy,), (), ()))
+        for state, expected in ((both, {1}), (only_copy, {1, 2})):
+            obs = replace(state.observation, enemy_cards=((RevealedCard(0, None, 10),),) * 3)
+            targets = {lane for lane in range(3) if has_high_power_target(obs, Play(0, lane, 4, 3, "shang_chi"))}
+            self.assertEqual(targets, expected)
 
     def test_unconfirmed_ambiguous_or_replaced_allies_do_not_gain_effects(self):
         before, after = self.friendly[:2]
@@ -299,6 +597,8 @@ class BoardMemoryTests(unittest.TestCase):
         ally, = policy.rank.call_args.args[0].my_cards[0]
         self.assertEqual(ally.card_id, "armor")
         self.assertEqual(records[-1]["lane_access"][0]["my_cards"][0]["track_id"], ally.track_id)
+        self.assertEqual(ally.power, 3)
+        self.assertEqual(records[-1]["lane_access"][0]["my_cards"][0]["power"], ally.power)
         card = policy.rank.call_args.args[0].enemy_cards[0][1]
         self.assertEqual((card.card_id, card.power), ("nightcrawler", 3))
         logged = records[-1]["lane_access"][0]["enemy_cards"][1]

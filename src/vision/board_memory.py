@@ -5,9 +5,10 @@ from dataclasses import dataclass, replace
 import cv2
 import numpy as np
 
+from src.core.effects import LOCATIONS
 from src.core.policy import Play
 from src.core.state import GamePhase, RevealedCard
-from src.vision.opponent_board import BADGE_Y_OFFSETS
+from src.vision.opponent_board import BADGE_Y_OFFSETS, board_art_signature, board_badge
 from src.vision.screen_reader import ScreenReader, ScreenState, board_image
 
 
@@ -36,6 +37,14 @@ def _similarity(art: np.ndarray | None, area: np.ndarray) -> float:
     return float(cv2.matchTemplate(area, art, cv2.TM_CCOEFF_NORMED).max())
 
 
+def _unique_matches(pairs: list[tuple[Slot, Slot]]) -> dict[Slot, Slot]:
+    """Keep target-to-source links only when both ends are unambiguous."""
+    return {
+        target: source for source, target in pairs
+        if sum(s == source or t == target for s, t in pairs) == 1
+    }
+
+
 def _associate(previous: dict[Slot, _Track], cards: dict[Slot, RevealedCard],
                areas: dict[Slot, np.ndarray]) -> dict[Slot, Slot]:
     """Keep stationary copies in place, then accept only unambiguous moves."""
@@ -59,9 +68,7 @@ def _associate(previous: dict[Slot, _Track], cards: dict[Slot, RevealedCard],
             if _similarity(track.art, areas[target]) >= 0.88:
                 moves.append((source, target))
 
-    for source, target in moves:
-        if sum(s == source or t == target for s, t in moves) == 1:
-            matches[target] = source
+    matches.update(_unique_matches(moves))
     return matches
 
 
@@ -78,11 +85,144 @@ class BoardMemory:
         self._allies: dict[Slot, _Track] = {}
         self._next_ally_id = 1
         self._counts: dict[int, int] = {}
+        self._locations: dict[int, str | None] = {}
         self._staged: tuple[Play, ...] = ()
         self._turn: int | None = None
         self._final = False
 
-    def _update_allies(self, state: ScreenState, blurred: np.ndarray, new_turn: bool) -> ScreenState:
+    def _match_copies(
+        self, current: dict[Slot, _Track], areas: dict[Slot, np.ndarray],
+        matches: dict[Slot, Slot], added: set[Slot], copy_lanes: set[int],
+    ) -> dict[Slot, Slot]:
+        # A move consumes the original. A copy needs a newly revealed original
+        # that survived in place and a new, independently visible destination.
+        sources = [
+            key for key, old in self._allies.items()
+            if old.staged and key[0] in copy_lanes and matches.get(key) == key
+        ]
+        pairs = []
+        for target in added:
+            for source in sources:
+                if source[0] == target[0]:
+                    continue
+                # Compare both ways to avoid assigning a name from a partial
+                # match with an adjacent card or a shared visual effect.
+                if (
+                    _similarity(current[source].art, areas[target]) >= 0.90
+                    and _similarity(current[target].art, areas[source]) >= 0.90
+                ):
+                    pairs.append((source, target))
+        return _unique_matches(pairs)
+
+    def _ally_shield(self, frame: np.ndarray, lane: int, slot: int) -> tuple[int, int]:
+        height, width = frame.shape[:2]
+        nx, ny = self.reader.config["lanes"][lane]["my_card_slots"][slot]
+        # Board signatures are anchored on the upper-right shield. Friendly
+        # slots give the card center at the normalized 631 px board width.
+        return round(nx * width) + 25, round(ny * height) - 32
+
+    def _ally_power(self, frame: np.ndarray, lane: int, slot: int) -> int | None:
+        board = self.reader.opponent_board
+        if board is None:
+            return None
+        x, y = self._ally_shield(frame, lane, slot)
+        patch = frame[y - 25:y + 26, x - 28:x + 29]
+        if patch.shape[:2] != (51, 57):
+            return None
+        hsv = cv2.cvtColor(patch, cv2.COLOR_BGR2HSV)
+        cx, cy = patch.shape[1] // 2, patch.shape[0] // 2
+        badge = board_badge(hsv, cx, cy)
+        if badge is not None and not badge.negative:
+            power = board.power(badge, min_margin=0.05)
+            if power is not None:
+                return power
+        # A nameplate above a rear slot can resemble a minus sign.
+        strict = board_badge(hsv, cx, cy, strict=True)
+        if strict is not None:
+            power = board.power(strict)
+            if power is not None or strict.negative:
+                return power
+        if self.reader.templates is None:
+            return None
+        return self.reader.templates.read_ally_shield(patch, hsv, cx, cy)
+
+    def _match_tokens(self, blurred: np.ndarray, added: set[Slot], token_id: str, per_lane: int) -> list[Slot]:
+        board = self.reader.opponent_board
+        if board is None:
+            return []
+        by_lane: dict[int, list[Slot]] = {}
+        for lane, slot in sorted(added):
+            x, y = self._ally_shield(blurred, lane, slot)
+            offsets = range(-4, 5, 2)
+            signatures = np.stack([
+                board_art_signature(blurred, x + dx, y + dy) for dx in offsets for dy in offsets
+            ])
+            name = board.identities.match_signatures(signatures, min_score=0.90, min_margin=0.20)
+            if name == token_id:
+                by_lane.setdefault(lane, []).append((lane, slot))
+        # Central Park can add only one Squirrel per lane.
+        # Savage Land needs two independent matches in its own lane.
+        return [key for slots in by_lane.values() if len(slots) == per_lane for key in slots]
+
+    def _track_location_cards(
+        self, current: dict[Slot, _Track], areas: dict[Slot, np.ndarray], blurred: np.ndarray,
+        matches: dict[Slot, Slot], counts: dict[int, int], locations: dict[int, str | None],
+    ) -> None:
+        opening = not self._counts and self._turn == 1 and not self._final
+        growth = {
+            lane: count - self._counts.get(lane, 0)
+            for lane, count in counts.items() if opening or lane in self._counts
+        }
+        added = {
+            key for key in current.keys() - self._allies.keys()
+            if key not in matches and growth.get(key[0], 0) > 0
+        }
+        if not added:
+            return
+        copy_lanes = set()
+        tokens = []
+        for lane, location_id in locations.items():
+            location = LOCATIONS.get(location_id)
+            if location is None or lane not in growth:
+                continue
+            if location_id == self._locations.get(lane):
+                if location.effect.kind == "copy_to_other_lane":
+                    copy_lanes.add(lane)
+                continue
+            if not location.token_id:
+                continue
+            amount = location.effect.amount
+            if location.tokens_each_lane:
+                if opening:
+                    continue
+                candidates = added
+            else:
+                # Without a previous board, require the complete opening pair.
+                if growth[lane] != amount:
+                    continue
+                candidates = {key for key in added if key[0] == lane}
+            tokens.append((location_id, location.token_id, amount, candidates))
+
+        copies = self._match_copies(current, areas, matches, added, copy_lanes)
+        for target, source in sorted(copies.items()):
+            original = current[source].card
+            card = RevealedCard(
+                target[1], original.card_id, None, track_id=self._next_ally_id,
+                remembered_name=True, copied_from_track_id=original.track_id,
+            )
+            self._next_ally_id += 1
+            current[target] = replace(current[target], card=card)
+        for location_id, token_id, amount, candidates in tokens:
+            for target in self._match_tokens(blurred, candidates - copies.keys(), token_id, amount):
+                card = RevealedCard(
+                    target[1], token_id, None, track_id=self._next_ally_id, generated_by_location_id=location_id,
+                )
+                self._next_ally_id += 1
+                current[target] = replace(current[target], card=card)
+
+    def _update_allies(
+        self, state: ScreenState, frame: np.ndarray, blurred: np.ndarray, new_turn: bool,
+    ) -> ScreenState:
         assert state.observation is not None
         height, width = blurred.shape[:2]
         areas = {}
@@ -123,11 +263,20 @@ class BoardMemory:
                 self._next_ally_id += 1
                 pending = True
             current[key] = _Track(card, art, pending)
+        locations = {lane.lane_id: lane.location_id for lane in state.lanes}
+        if new_turn and not staged:
+            self._track_location_cards(current, areas, blurred, matches, counts, locations)
+        self._locations = locations
         self._allies, self._counts, self._staged = current, counts, staged
 
+        # Only identity persists in memory. Read each revealed card's current
+        # Power independently, including copies and cards that changed slots.
         allies = tuple(
-            tuple(t.card for (index, _), t in current.items()
-                  if index == lane.lane_id and not t.staged and t.card.card_id is not None)
+            tuple(
+                replace(track.card, power=self._ally_power(frame, index, slot))
+                for (index, slot), track in current.items()
+                if index == lane.lane_id and not track.staged and track.card.card_id is not None
+            )
             for lane in state.lanes
         )
         lanes = tuple(replace(lane, my_cards=own) for lane, own in zip(state.lanes, allies, strict=True))
@@ -176,7 +325,7 @@ class BoardMemory:
 
         frame = board_image(image)
         blurred = cv2.GaussianBlur(frame, (5, 5), 1)
-        state = self._update_allies(state, blurred, new_turn)
+        state = self._update_allies(state, frame, blurred, new_turn)
         if self.reader.opponent_board is None:
             return state
         cards = {(lane.lane_id, c.slot_index): c for lane in state.lanes for c in lane.enemy_cards}

@@ -13,6 +13,7 @@ CARD_NAME_KEYS = {name_key(name): card_id for card_id, name in CARD_NAMES.items(
 NEAR_OFFSETS = (0, -0.009, 0.009), (0, -0.008, 0.008)
 WIDE_OFFSETS = (0, -0.006, 0.006, -0.012, 0.012, -0.018, 0.018), (0, -0.006, 0.006, -0.012, 0.012)
 FINE_OFFSETS = (0, -0.003, 0.003), (0, -0.003, 0.003, -0.009, 0.009, -0.012, 0.012)
+COMPACT_OFFSETS = (0, -0.003, 0.003, -0.006, 0.006), (0, -0.003, -0.006, -0.0075, -0.009, -0.012, -0.015)
 
 
 def card_art_signature(
@@ -54,7 +55,14 @@ class CardIdentity:
             return match
         # A smaller hand enlarges the artwork. Check finer alignment at both
         # heights with a higher confidence threshold before relying on name OCR.
-        return self.match_art(image, card, FINE_OFFSETS, min_score=0.85, min_margin=0.22, padding=(0, 0.0055))
+        match = self.match_art(image, card, FINE_OFFSETS, min_score=0.85, min_margin=0.22, padding=(0, 0.0055))
+        if match is not None:
+            return match
+        # In crowded hands the artwork shrinks and its center moves up.
+        # Trim both edges vertically to keep the nameplate out of the crop.
+        return self.match_art(
+            image, card, COMPACT_OFFSETS, min_score=0.85, min_margin=0.22, padding=(-0.0055, -0.003, -0.0065),
+        )
 
     def match_art(
         self, image: np.ndarray, card: HandCard,

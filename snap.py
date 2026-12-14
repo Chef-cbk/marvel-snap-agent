@@ -57,7 +57,8 @@ def parse_args() -> argparse.Namespace:
     play.add_argument("--queue", action="store_true", help="Start one new match from the menu or previous results")
     play.add_argument("--trace-dir", type=Path, help="Save decision log and hand, energy and lane captures in a new folder")
     play.add_argument("--timeout", type=positive, default=480, help="Overall timeout in seconds")
-    play.add_argument("--wait", type=positive, default=45, help="Stop after this many seconds without progress")
+    play.add_argument("--wait", type=positive, default=45,
+                      help="Seconds without progress before stopping (doubled during confirmed turn resolution)")
     for command in (training, evaluation, inspect, play):
         command.add_argument("--model", type=Path)
     for command in (training, evaluation):
@@ -108,6 +109,7 @@ def main() -> None:
         if drill_type is ShangChiDrill:
             baseline = Policy.load(DEFAULT_MODEL)
             protected_results = []
+            partial_results = []
             for target, decoy in permutations(range(3), 2):
                 state = ShangChiDrill(np.random.default_rng(args.seed), (target, decoy)).observe()
                 original_action = baseline.rank(state)[0][0]
@@ -118,11 +120,15 @@ def main() -> None:
                     f"12 Power in lane {target + 1}, 4+4+4 Power in lane {decoy + 1}"
                     f" | original: {original} | trained: {trained}"
                 )
+                partial = ShangChiDrill(np.random.default_rng(args.seed), (target, decoy), hidden_badge=True)
+                action = policy.rank(partial.observe())[0][0]
+                partial_results.append(action is not None and action.lane == target)
                 for protection in ShangChiDrill.PROTECTIONS:
                     drill = ShangChiDrill(np.random.default_rng(args.seed), (target, decoy), protection=protection)
                     action = policy.rank(drill.observe())[0][0]
                     protected_results.append(action is not None and action.lane == target)
             print(f"Chose the unprotected target in {sum(protected_results)}/{len(protected_results)} cases")
+            print(f"Chose the target with a second unreadable badge in {sum(partial_results)}/{len(partial_results)} cases")
             print(f"Original: {summary(evaluate(baseline, args.episodes, args.seed, drill_type))}")
         print(f"Policy:  {summary(evaluate(policy, args.episodes, args.seed, drill_type))}")
         print(f"Random:  {summary(evaluate(None, args.episodes, args.seed, drill_type))}")
@@ -130,7 +136,9 @@ def main() -> None:
 
     import yaml
 
-    from src.control.live import card_record, describe_action, lane_access_record, play_match
+    from src.control.live import (
+        card_record, describe_action, lane_access_record, location_bonus_records, play_match, projection_records,
+    )
     from src.vision.badges import BadgeTemplates
     from src.vision.card_identity import CardIdentity
     from src.vision.opponent_board import OpponentBoardReader
@@ -162,6 +170,8 @@ def main() -> None:
         "energy": observation.energy if observation else None,
         "lane_scores_single_frame": [{"mine": mine, "enemy": enemy} for mine, enemy in state.lane_scores],
         "estimated_lane_margins": observation.margins if observation else None,
+        "location_bonuses": location_bonus_records(observation) if observation else [],
+        **projection_records(observation),
         "lane_access": lane_access_record(state.lanes),
         "hand": [
             {"slot": c.slot_index + 1, "playable": c.playable, "cost": c.cost, "power": c.power,

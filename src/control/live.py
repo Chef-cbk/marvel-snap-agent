@@ -11,14 +11,22 @@ import numpy as np
 import Quartz
 
 from src.control.mouse_macos import click_norm, move_norm, smooth_drag_norm
-from src.core.effects import CARD_NAMES, CARDS, LOCATIONS
-from src.core.policy import Action, Play, Policy, has_high_power_target
-from src.core.state import GamePhase, LaneState
+from src.core.effects import CARD_NAMES, CARDS, LOCATIONS, location_bonuses
+from src.core.policy import Action, Observation, Play, Policy, action_projections, has_high_power_target
+from src.core.state import GamePhase, LaneState, RevealedCard
 from src.core.window import WindowRect, find_snap_window, list_visible_windows
 from src.vision.board_memory import BoardMemory
 from src.vision.capture import ScreenCapturer
 from src.vision.ocr import require_vision
-from src.vision.screen_reader import TERMINAL, LaneScore, ScreenReader, ScreenState, crop, read_text
+from src.vision.screen_reader import TERMINAL, LaneScore, ScreenReader, ScreenState, crop, read_text, wide_score_crop
+
+
+def save_match_result(trace: Path, image: np.ndarray, result: str) -> None:
+    if not cv2.imwrite(str(trace / "finish.png"), image):
+        raise RuntimeError(f"Could not save match result in {trace}")
+    # A result banner alone does not tell us the stake.
+    record = {"result": result, "cube_delta": None, "evidence": "finish.png"}
+    (trace / "result.json").write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
 
 
 def describe_action(action: Action) -> str:
@@ -30,6 +38,15 @@ def describe_action(action: Action) -> str:
 def card_record(card_id: str | None) -> dict:
     card = CARDS.get(card_id)
     return {"card_id": card_id, "name": CARD_NAMES.get(card_id), "ability": asdict(card.effect) if card else None}
+
+
+def _ally_record(card: RevealedCard) -> dict:
+    record = {"slot": card.slot_index + 1, "track_id": card.track_id, "power": card.power, **card_record(card.card_id)}
+    if card.copied_from_track_id is not None:
+        record["copied_from_track_id"] = card.copied_from_track_id
+    if card.generated_by_location_id is not None:
+        record["generated_by_location_id"] = card.generated_by_location_id
+    return record
 
 
 def lane_access_record(lanes: tuple[LaneState, ...]) -> list[dict]:
@@ -44,10 +61,7 @@ def lane_access_record(lanes: tuple[LaneState, ...]) -> list[dict]:
             "effect": asdict(location.effect) if location else None,
             "effect_ocr": lane.location_rule_read,
             "card_play_restriction": asdict(lane.card_play_restriction) if lane.card_play_restriction else None,
-            "my_cards": [
-                {"slot": card.slot_index + 1, "track_id": card.track_id, **card_record(card.card_id)}
-                for card in lane.my_cards
-            ],
+            "my_cards": [_ally_record(card) for card in lane.my_cards],
             "enemy_cards": [
                 {"slot": card.slot_index + 1, "card_id": card.card_id,
                  "name": CARD_NAMES.get(card.card_id), "power": card.power,
@@ -57,6 +71,72 @@ def lane_access_record(lanes: tuple[LaneState, ...]) -> list[dict]:
             ],
         })
     return rows
+
+
+def location_bonus_records(observation: Observation) -> list[dict]:
+    return [
+        {**asdict(bonus), "source_lane": bonus.source_lane + 1,
+         "target_lanes": [lane + 1 for lane in bonus.target_lanes]}
+        for bonus in observation.location_bonuses
+    ]
+
+
+def projection_records(observation: Observation | None) -> dict:
+    records = {
+        "baxter_projections": [], "devil_dinosaur_projections": [],
+        "location_power_projections": [], "sunspot_projections": [], "ironheart_projections": [],
+        "spider_woman_projections": [], "shang_chi_projections": [],
+    }
+    if observation is None:
+        return records
+    baseline, choices = action_projections(observation)
+    pending_spider = any(p.card_id == "spider_woman" for p in observation.staged)
+    pending_shang = any(p.card_id == "shang_chi" for p in observation.staged)
+    for play, projection in (*choices.items(), (None, baseline)):
+        record = {"slot": play.slot + 1 if play else None, "lane": play.lane + 1 if play else None,
+                  "projected_margins": projection.projected_margins}
+        if pending_spider or (play and play.card_id == "spider_woman"):
+            records["spider_woman_projections"].append({
+                **record, "played_power": projection.played_power,
+                "reduced_enemy_power": projection.reduced_enemy_power,
+                "staged_reductions_by_lane": projection.staged_reductions_by_lane,
+            })
+        if pending_shang or (play and play.card_id == "shang_chi"):
+            records["shang_chi_projections"].append({
+                **record, "played_power": projection.played_power,
+                "destroyed_enemy_power": projection.destroyed_enemy_power,
+                "staged_destroyed_power_by_lane": projection.staged_destroyed_power_by_lane,
+            })
+        if projection.dinosaur:
+            records["devil_dinosaur_projections"].append({**record, **asdict(projection.dinosaur)})
+        if projection.sunspot:
+            records["sunspot_projections"].append({
+                **record, **asdict(projection.sunspot), "played_power": projection.played_power,
+            })
+        if projection.ironheart:
+            buff = projection.ironheart
+            records["ironheart_projections"].append({
+                **record, "reveals": [{**asdict(r), "lane": r.lane + 1} for r in buff.reveals],
+                "guaranteed_bonus_by_lane": buff.guaranteed_bonus_by_lane,
+                "expected_bonus_by_lane": buff.expected_bonus_by_lane,
+                "outcomes": [asdict(o) for o in buff.outcomes],
+            })
+        if (projection.location_power_change or projection.staged_location_changes != baseline.staged_location_changes
+                or (play is None and any(projection.staged_location_changes))):
+            records["location_power_projections"].append({
+                **record, "location_id": observation.locations[play.lane] if play else None,
+                "power_change": projection.location_power_change, "played_power": projection.played_power,
+                "staged_power_changes": projection.staged_location_changes,
+            })
+        if play is None or projection.margin_change_per_other_lane is None:
+            continue
+        record["margin_change_per_other_lane"] = projection.margin_change_per_other_lane
+        if projection.destroyed_enemy_power:
+            record["destroyed_enemy_power"] = projection.destroyed_enemy_power
+        if play.card_id == "spider_woman":
+            record["reduced_enemy_power"] = projection.reduced_enemy_power
+        records["baxter_projections"].append(record)
+    return records
 
 
 def decision_record(
@@ -98,6 +178,8 @@ def decision_record(
             for mine, enemy in state.lane_scores
         ],
         "lane_score_reads": lane_score_reads or [],
+        "location_bonuses": location_bonus_records(observation),
+        **projection_records(replace(observation, plays=tuple(offered_plays))),
         "lane_access": lane_access_record(state.lanes),
         "staged_plays": [
             {"order": order, "lane": placed.lane + 1, "slot_at_placement": placed.slot + 1,
@@ -190,13 +272,17 @@ def confirm_lane_scores(
             print("Lane scores uncertain. Reading another frame.", flush=True)
         previous_colors = colors
 
-    observation = replace(detailed.observation, margins=margins)
+    observation = replace(
+        detailed.observation, margins=margins,
+        location_bonuses=location_bonuses(detailed.observation.locations, confirmed),
+    )
     return replace(detailed, observation=observation, lane_scores=confirmed), reads
 
 
 def lane_evidence(frames: list[np.ndarray], lanes: list[dict]) -> np.ndarray:
     # Rows follow confirmation order. Columns hold own and opponent badges for each lane.
-    rows = [[crop(frame, lane[side]) for lane in lanes for side in ("my_power", "enemy_power")] for frame in frames]
+    rows = [[wide_score_crop(frame, lane[side]) for lane in lanes for side in ("my_power", "enemy_power")]
+            for frame in frames]
     height = max(badge.shape[0] for row in rows for badge in row)
     width = max(badge.shape[1] for row in rows for badge in row)
     return np.vstack([
@@ -221,40 +307,77 @@ def assert_input_target(expected: WindowRect, points: tuple[tuple[float, float],
             raise RuntimeError("Another window covers the input target.")
 
 
-def queue_match(capturer: ScreenCapturer, window: WindowRect, ui: dict, wait: int) -> None:
+def queue_screen(image: np.ndarray, ui: dict) -> str:
+    """Identify actionable controls separately from the animated news panel."""
+    labels = {text.strip().rstrip("!.") for text in read_text(image, scale=1)}
+    if any(text == "SEARCHING" or "SEARCHING FOR" in text for text in labels):
+        return "searching"
+    if "RETREAT" in labels and any("END TURN" in text or "END TURM" in text for text in labels):
+        return "in_match"
+
+    def button(box, label):
+        area = crop(image, box)
+        return any(text.strip().rstrip("!.") == label
+                   for scale in (2, 3) for text in read_text(area, scale=scale))
+
+    if TERMINAL.intersection(labels):
+        return "next" if "NEXT" in labels or button(ui["results_next_button"], "NEXT") else "results"
+    if labels.intersection({"CANCEL", "RETREAT", "COLLECT REWARDS", "NEXT"}):
+        return "other"
+    if "MAIN" in labels or button(ui.get("main_tab_label", (0.435, 0.955, 0.565, 0.995)), "MAIN"):
+        return "play" if button(ui["main_play_button"], "PLAY") else "main"
+    # Skip the full-screen OCR dependency when the first turn appears quickly.
+    if button(ui["retreat_button"], "RETREAT"):
+        turn = read_text(crop(image, ui["end_turn_button"]), scale=3)
+        if {"END TURN", "END TURM"}.intersection(turn):
+            return "in_match"
+    return "other"
+
+
+def queue_match(capturer: ScreenCapturer, window: WindowRect, ui: dict, wait: int,
+                trace_dir: Path | None = None) -> None:
     deadline = monotonic() + wait
-    previous_results_closed = False
-    play_attempts = 0
-    play_clicked_at = 0.0
+    attempts = {"next": 0, "play": 0}
+    targets = {"next": "results_next_click", "play": "main_play_click"}
+    last_click = float("-inf")
+    previous = None
+    visible_since = 0.0
+    image = None
 
     while monotonic() < deadline:
         active = current_window(window)
         image = capturer.grab_window(active)
-        labels = set(read_text(image, scale=1))
-        in_match = "RETREAT" in labels and any("END TURN" in text for text in labels)
-        searching = any("SEARCHING FOR" in text for text in labels)
-        if searching or in_match:
-            if play_attempts == 0:
+        screen = queue_screen(image, ui)
+        now = monotonic()
+        if screen != previous:
+            print(f"Queue screen: {screen}", flush=True)
+            previous = screen
+            visible_since = now
+        if screen in ("searching", "in_match"):
+            if not attempts["play"]:
                 raise RuntimeError("Matchmaking or a match was already active before this run.")
             print("Matchmaking confirmed", flush=True)
             return
-
-        previous_result = TERMINAL.intersection(text.rstrip("!.") for text in labels)
-        if not previous_results_closed and not play_attempts and previous_result and "NEXT" in labels:
-            point = tuple(ui["results_next_click"])
-            assert_input_target(active, (point,))
-            click_norm(active, *point, hold_sec=0.14)
-            previous_results_closed = True
-        elif "MAIN" in labels and "PLAY" in read_text(crop(image, ui["main_play_button"])):
-            if play_attempts < 2 and monotonic() - play_clicked_at >= 3:
-                point = tuple(ui["main_play_click"])
+        # Play becomes visible before the post-match transition accepts clicks.
+        # Require fresh, consecutive observations, including for a single retry.
+        if screen in targets and not (screen == "next" and attempts["play"]):
+            delay = 3.0 if attempts[screen] else 1.5
+            if now - visible_since >= 0.8 and now - last_click >= delay:
+                if attempts[screen] >= 2:
+                    break
+                point = tuple(ui[targets[screen]])
                 assert_input_target(active, (point,))
-                click_norm(active, *point, hold_sec=0.14)
-                play_attempts += 1
-                play_clicked_at = monotonic()
-                print("Requested one match", flush=True)
-        sleep(0.4)
-    raise RuntimeError("Matchmaking did not start from the main menu.")
+                click_norm(active, *point, hold_sec=0.16)
+                move_norm(active, 0.50, 0.69)
+                attempts[screen] += 1
+                last_click = monotonic()
+                visible_since = last_click
+                print(f"Queue clicked {screen.upper()} ({attempts[screen]}/2)", flush=True)
+        sleep(0.3)
+    if trace_dir is not None and image is not None:
+        cv2.imwrite(str(trace_dir / "queue-timeout.png"), crop(image, (0.0, 0.72, 1.0, 1.0)))
+    raise RuntimeError(f"Matchmaking did not start. Last screen: {previous}, "
+                       f"NEXT clicks: {attempts['next']}, PLAY clicks: {attempts['play']}.")
 
 
 @require_vision()
@@ -262,13 +385,23 @@ def play_match(
     reader: ScreenReader, policy: Policy, *, execute: bool, timeout: int, wait: int, queue: bool = False,
     trace_dir: Path | None = None,
 ) -> None:
+    missing = []
+    if not Quartz.CGPreflightScreenCaptureAccess():
+        missing.append("Screen Recording")
+    if execute and not Quartz.CGPreflightPostEventAccess():
+        missing.append("Accessibility")
+    if missing:
+        if Quartz.CGSessionCopyCurrentDictionary() is None:
+            raise RuntimeError(
+                f"No macOS desktop session visible to this process ({', '.join(missing)} unavailable). "
+                "Run the command in Terminal on the logged-in desktop. "
+                "For one live match, open Play-SNAP.command in Finder."
+            )
+        raise RuntimeError(f"This process lacks macOS access: {', '.join(missing)}. "
+                           "Run from a local terminal with the required permissions.")
     window = find_snap_window()
     if window is None:
-        raise RuntimeError("SNAP window not found. Open a match and bring SNAP to the front.")
-    if not Quartz.CGPreflightScreenCaptureAccess():
-        raise RuntimeError("macOS Screen Recording permission is required for this terminal.")
-    if execute and not Quartz.CGPreflightPostEventAccess():
-        raise RuntimeError("macOS Accessibility permission is required to send mouse input.")
+        raise RuntimeError("No visible SNAP window in this desktop session. Bring SNAP to the front.")
     if queue:
         window.focus(wait_sec=0.85)
     current_window(window)
@@ -293,7 +426,7 @@ def play_match(
     stalled_since = monotonic()
     try:
         if queue:
-            queue_match(capturer, window, reader.config["ui"], wait)
+            queue_match(capturer, window, reader.config["ui"], wait, trace_dir)
             stalled_since = monotonic()
         while monotonic() < deadline:
             active = current_window(window)
@@ -305,13 +438,18 @@ def play_match(
             now = monotonic()
             if not stable or stable_since is None:
                 stable_since = now
-            if now - stalled_since > wait:
-                raise RuntimeError(f"No confirmed progress for {wait} seconds. Last button: {state.button!r}")
+            # Opponent thinking time and serial card reveals can both occur
+            # after one End Turn. Give them one extra, bounded wait interval.
+            stall_limit = 2 * wait if submit_acknowledged and not opened_results else wait
+            if now - stalled_since > stall_limit:
+                raise RuntimeError(f"No confirmed progress for {stall_limit} seconds. Last button: {state.button!r}")
             if not stable or now - stable_since < 0.75:
                 sleep(0.20)
                 continue
             if state.phase is GamePhase.GAME_OVER:
                 if state.result is not None and (state.results_open or not execute):
+                    if execute and trace_dir is not None and decision_number and state.results_open:
+                        save_match_result(trace_dir, image, state.result)
                     print(f"Match finished: {state.result}", flush=True)
                     return
                 if not execute:
@@ -328,7 +466,7 @@ def play_match(
                 continue
             observation = state.observation
             if observation is None:
-                if submitted_turn is not None and state.phase is GamePhase.RESOLVING:
+                if submitted_turn is not None and submitted_turn == last_turn and state.phase is GamePhase.RESOLVING:
                     submit_acknowledged = True
                 sleep(0.25)
                 continue
@@ -460,7 +598,7 @@ def play_match(
                 submitted_turn = turn
                 submit_attempts += 1
                 submit_time = monotonic()
-                stalled_since = now
+                stalled_since = submit_time
             else:
                 card = state.hand[action.slot]
                 point = tuple(reader.config["lanes"][action.lane]["drop_point"])

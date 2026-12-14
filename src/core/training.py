@@ -1,12 +1,12 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import numpy as np
 
 from src.core.effects import CARDS
-from src.core.policy import Action, Observation, Play, Policy, action_features, high_power_targets
+from src.core.policy import FEATURE_COUNT, Action, Observation, Play, Policy, action_features, high_power_targets
 from src.core.state import RevealedCard
 
 
@@ -121,6 +121,7 @@ class ShangChiDrill:
 
     def __init__(
         self, rng: np.random.Generator, lane_pair: tuple[int, int] | None = None, *, protection: str | None = None,
+        hidden_badge: bool = False,
     ) -> None:
         if lane_pair is None:
             lane_pair = tuple(map(int, rng.permutation(3)[:2]))
@@ -128,7 +129,10 @@ class ShangChiDrill:
         self.energy = int(rng.integers(4, 7))
         self.plays = tuple(Play(0, lane, 4, 3, "shang_chi") for lane in sorted(lane_pair))
         enemies: list[tuple[RevealedCard, ...]] = [(), (), ()]
-        enemies[self.target_lane] = (RevealedCard(0, None, 12),)
+        self.hidden_badge = hidden_badge
+        enemies[self.target_lane] = (
+            (RevealedCard(0, None, 10), RevealedCard(1, None, 2)) if hidden_badge else (RevealedCard(0, None, 12),)
+        )
         locations: list[str | None] = [None, None, None]
         if protection is None:
             enemies[self.decoy_lane] = tuple(RevealedCard(slot, None, 4) for slot in range(3))
@@ -151,9 +155,13 @@ class ShangChiDrill:
         return tuple(tuple(c.power for c in lane if c.power is not None) for lane in self.enemy_cards)
 
     def observe(self) -> Observation:
+        visible = list(self.enemy_cards)
+        if self.hidden_badge:
+            target, other = visible[self.target_lane]
+            visible[self.target_lane] = (target, replace(other, power=None))
         return Observation(
             self.energy, 1, self.margins, self.plays, hand_size=1,
-            locations=self.locations, enemy_cards=self.enemy_cards,
+            locations=self.locations, enemy_cards=tuple(visible),
         )
 
     def step(self, action: Action) -> tuple[float, bool]:
@@ -161,7 +169,7 @@ class ShangChiDrill:
         if action is not None:
             if action not in self.plays:
                 raise ValueError("Illegal placement in the Shang-Chi drill")
-            targets = high_power_targets(self.observe(), action)
+            targets = high_power_targets(replace(self.observe(), enemy_cards=self.enemy_cards), action)
             destroyed_power = targets[0].power if targets else 0
             margins[action.lane] += (action.power or 0) + destroyed_power
         return float(np.sign(sorted(margins)[1])), True
@@ -178,8 +186,11 @@ def train(
     rng = np.random.default_rng(np.random.SeedSequence([seed, policy.episodes]))
     discount = 0.98
     recent = []
+    # A fully determined removal is already priced into lane margins. Only
+    # uncertain targets exercise the opponent policy's trainable fallback.
+    train_fallback = drill_type is ShangChiDrill and trainable_from == FEATURE_COUNT
     for _ in range(episodes):
-        drill = drill_type(rng)
+        drill = ShangChiDrill(rng, hidden_badge=True) if train_fallback else drill_type(rng)
         epsilon = max(0.08, 0.7 / (1 + policy.episodes / 400))
         rate = 0.035 / (1 + policy.episodes / 4000)
         traces = np.zeros_like(policy.weights)
