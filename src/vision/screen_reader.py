@@ -8,8 +8,8 @@ import numpy as np
 
 from src.core.effects import LOCATION_CARD_RESTRICTIONS, LOCATIONS, location_bonuses, name_key
 from src.core.policy import Observation, Play
-from src.core.state import GamePhase, HandCard, LaneState
-from src.vision.badges import BadgeTemplates, gold_power_ink, green_power_ink, has_white_power_ink
+from src.core.state import GamePhase, HandCard, HeldCard, LaneState
+from src.vision.badges import BadgeTemplates, energy_pair, gold_power_ink, green_power_ink, has_white_power_ink
 from src.vision.card_identity import CardIdentity, read_card_name
 from src.vision.ocr import end_turn_text, location_text, read_text, retreat_text
 from src.vision.opponent_board import OpponentBoardReader
@@ -218,10 +218,24 @@ def location_identity(lines: list[str]) -> tuple[str | None, str | None, str | N
     key = name_key(title)
     location_id = LOCATION_NAMES.get(key)
     rule_key = name_key(rule)
+    if key == "DIMBO" and re.fullmatch(r"THEREISATUR[NH]7THISGAME", rule_key):
+        location_id = "limbo"
+    if key == "DATKDIMENSION" and rule_key.endswith("EVEALEDUNTILTHEGAMEENDS"):
+        location_id = "dark_dimension"
     if key == "KYLA" and "PLAYCARDSHEREAFTERTURN4" in rule_key:
         location_id = "kyln"
     if key == "SINISTERLAND" and "COPYANOTHERLOCATION" in rule_key:
         location_id = "sinister_london"
+    # A misread Compound would close two other lanes. Require the turn
+    # and the complete placement rule before accepting a noisy title.
+    if key in {"AVENGERSCAMPAUND", "AVENGERSCOMPAUND", "AVENGERSCAMPOUND"} and re.fullmatch(
+        r"ONTU(?:RN|RO|MN)5W?ALLCARDSMUSTBEPLAYEDHERE", rule_key
+    ):
+        location_id = "avengers_compound"
+    if key in {"MINIATURIZEDLAH", "MINIATURTZEDLAB", "MINTATURIZEDLAB"} and re.fullmatch(
+        r"ONTURNS34L?AND5NOCARDSCANBEADDEDHERE", rule_key
+    ):
+        location_id = "miniaturized_lab"
     # Require the destination as well as the noisy title. Sinister London
     # starts with the same rule but sends its copy to another location.
     if key in {"ELONINGVATS", "GLONINGVATS", "HLONINGVATS"} and re.fullmatch(
@@ -252,6 +266,8 @@ def location_restrictions(lines: list[str], turn: int | None) -> tuple[int, bool
     capacity = 1 if title in {"THE SPACE THRONE", "SPACE THRONE"} else 4
     denial = r"(?:YOU (?:CANT|CAN NOT|CANNOT) PLAY CARDS HERE|CARDS (?:CANT|CAN NOT|CANNOT) BE PLAYED HERE|NO CARDS CAN BE PLAYED HERE)"
     if title in {"FLOODED", "SANCTUM SANCTORUM"} and re.fullmatch(denial, description):
+        return capacity, True
+    if turn in (3, 4, 5) and location_identity(lines)[0] == "miniaturized_lab":
         return capacity, True
 
     after_turn = re.fullmatch(fr"{denial} AFTER TURN ([1-9])", description)
@@ -332,11 +348,13 @@ TERMINAL = {"VICTORY", "DEFEAT", "DEFEATED", "TIE", "DRAW", "ESCAPED", "RETREATE
 
 class ScreenReader:
     def __init__(self, config: dict, templates: BadgeTemplates | None = None,
-                 card_identity: CardIdentity | None = None, opponent_board: OpponentBoardReader | None = None) -> None:
+                 card_identity: CardIdentity | None = None, opponent_board: OpponentBoardReader | None = None,
+                 *, deck: str | None = None) -> None:
         self.config = config
         self.templates = templates
         self.card_identity = card_identity
         self.opponent_board = opponent_board
+        self.deck = deck
 
     def identify_hand(self, image: np.ndarray, hand: tuple[HandCard, ...]) -> None:
         for card in hand:
@@ -388,6 +406,14 @@ class ScreenReader:
                 card_play_restriction=LOCATION_CARD_RESTRICTIONS.get(location_id),
                 enemy_card_count=len(enemy_cards), enemy_cards=enemy_cards,
             ))
+        # A full Compound still rules out playing elsewhere. Recompute on
+        # every frame so a replacement location or a new turn lifts the lock.
+        if turn == LOCATIONS["avengers_compound"].effect.limit and any(
+            lane.location_id == "avengers_compound" for lane in result
+        ):
+            for lane in result:
+                if lane.location_id != "avengers_compound":
+                    lane.locked = True
         return tuple(result)
 
     def read(self, image: np.ndarray, *, details: bool = True, final_turn_hint: int | None = None) -> ScreenState:
@@ -426,19 +452,30 @@ class ScreenReader:
             if match:
                 turn = int(match[1])
                 max_turn = 6 if match[2] in {"B", "В"} else int(match[2])
+                # OCR can confuse the small denominator with 5 or 8. Only
+                # correct it when the full visual fraction agrees on the turn.
+                visual = end_turn_text(button_image)
+                if len(visual) == 2 and visual[1].startswith(f"{turn}/"):
+                    max_turn = int(visual[1].split("/")[1])
                 if turn <= max_turn:
                     break
                 turn = max_turn = None
 
         energy_box = crop(image, ui["energy_digit"])
-        energy = self.templates.read(energy_box, "energy") if self.templates else None
+        left, top, right, bottom = ui["energy_digit"]
+        padding = (right - left) / 4
+        wide = crop(image, (max(0, left - padding), top, min(1, right + padding), bottom))
+        energy = self.templates.read(energy_box, "energy", wider=wide) if self.templates else None
         energy_source = "badge_template"
         if energy is None:
-            energy = number(energy_box, 0, 30, scale=1)
+            low = 10 if energy_pair(wide) else 0
+            if low:
+                energy_box = wide
+            energy = number(energy_box, low, 30, scale=1)
             energy_source = "vision_ocr_1x"
-        if energy is None:
-            energy = number(energy_box, 0, 30, scale=3)
-            energy_source = "vision_ocr_3x"
+            if energy is None:
+                energy = number(energy_box, low, 30, scale=3)
+                energy_source = "vision_ocr_3x"
         energy_from_ui = energy
         if energy is None or (turn is None and not final_turn):
             return ScreenState(
@@ -468,6 +505,8 @@ class ScreenReader:
         locations = tuple(lane.location_id for lane in lanes) if lanes else (None, None, None)
         state = Observation(
             energy, remaining, margins, plays, hand_size=len(hand),
+            deck=self.deck, turn_number=current_turn,
+            hand_cards=tuple(HeldCard(c.card_id, c.cost) for c in hand) if details else (),
             locations=locations, location_bonuses=location_bonuses(locations, lane_scores),
             revealed_allies=sum(lane.my_card_count for lane in lanes),
             occupied_by_lane=tuple(lane.my_card_count for lane in lanes) if lanes else None,

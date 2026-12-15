@@ -15,6 +15,7 @@ from threading import Lock
 import objc
 import Quartz
 
+from src.core.effects import CARD_NAMES, DECK_NAMES, DEFAULT_DECK, DINO_TEMPO, KAZAR_COSTS
 from src.core.window import find_snap_window
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -23,6 +24,10 @@ ADDRESS = ("127.0.0.1", 8765)
 HOST = f"{ADDRESS[0]}:{ADDRESS[1]}"
 URL = f"http://{HOST}"
 HOSTS = {HOST, f"localhost:{ADDRESS[1]}"}
+DECK_CARDS = {
+    "kazar": [CARD_NAMES[key] for key in KAZAR_COSTS],
+    "dino-tempo": [CARD_NAMES[key] for key in DINO_TEMPO],
+}
 FILES = {"/": ("index.html", "text/html"), "/app.css": ("app.css", "text/css"),
          "/app.js": ("app.js", "text/javascript")}
 
@@ -40,7 +45,7 @@ def readiness(root: Path) -> dict[str, bool]:
 
 def match_data(folder: Path) -> dict:
     """Keep only the fields on the dashboard. The last log line may still be in flight."""
-    match = dict(id=folder.name, result=None, cubes=None, turn=None, scores=[], plays=[])
+    match = dict(id=folder.name, deck=None, result=None, cubes=None, turn=None, scores=[], plays=[])
     try:
         result = json.loads((folder / "result.json").read_text())
         match.update(result=result.get("result"), cubes=result.get("cube_delta"))
@@ -57,7 +62,7 @@ def match_data(folder: Path) -> dict:
         except ValueError:
             continue
         turn = event.get("turn")
-        match.update(turn=turn, scores=event.get("lane_scores", []))
+        match.update(deck=event.get("deck"), turn=turn, scores=event.get("lane_scores", []))
         # A decision describes an attempted drag. Only staged plays were confirmed.
         for play in event.get("staged_plays", []):
             key = (turn, play["order"])
@@ -76,24 +81,28 @@ class Dashboard:
         self.child = None
         self.trace = None
         self.stopping = False
+        self.deck = DEFAULT_DECK
 
     def running(self) -> bool:
         return self.child is not None and self.child.poll() is None
 
-    def start(self) -> None:
+    def start(self, deck: str = DEFAULT_DECK) -> None:
         with self.lock:
             if self.running():
                 raise ValueError("บอตกำลังเล่นอยู่")
+            if deck not in DECK_NAMES:
+                raise ValueError("ไม่พบแผนการเล่นสำหรับเด็คนี้")
             if not all(readiness(self.root).values()):
                 raise ValueError("ยังไม่พร้อมเริ่มเกม ตรวจรายการความพร้อมอีกครั้ง")
             self.runs.mkdir(exist_ok=True)
             trace = self.runs / datetime.now().strftime("trace_%Y%m%d_%H%M%S_%f")
             command = [sys.executable, "-u", "snap.py", "play", "--execute", "--queue",
-                       "--model", "runs/policy-opponent.npz", "--trace-dir", str(trace)]
+                       "--deck", deck, "--model", "runs/policy-opponent.npz", "--trace-dir", str(trace)]
             with trace.with_suffix(".log").open("xb") as log:
                 self.child = subprocess.Popen(command, cwd=self.root, stdin=subprocess.DEVNULL,
                                               stdout=log, stderr=subprocess.STDOUT)
             self.trace = trace
+            self.deck = deck
             self.stopping = False
 
     def stop(self) -> None:
@@ -107,6 +116,7 @@ class Dashboard:
         with self.lock:
             active = self.running()
             trace = self.trace
+            deck = self.deck
             state = "idle"
             message = ""
             if active:
@@ -131,7 +141,8 @@ class Dashboard:
                          reverse=True)
         if active:
             folders = [trace] + [p for p in folders if p != trace]
-        return dict(state=state, message=message, checks=checks, matches=[match_data(p) for p in folders[:10]])
+        return dict(state=state, message=message, checks=checks, decks=DECK_NAMES, deck=deck, deck_cards=DECK_CARDS,
+                    matches=[match_data(p) for p in folders[:10]])
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -168,11 +179,13 @@ class Handler(BaseHTTPRequestHandler):
                 or self.headers.get("X-Snap-Control") != "1"):
             return self.respond(403, {})
         dashboard = self.server.dashboard
-        action = {"/api/start": dashboard.start, "/api/stop": dashboard.stop}.get(self.path)
-        if action is None:
-            return self.respond(404, {})
         try:
-            action()
+            if self.path == "/api/start":
+                dashboard.start(self.headers.get("X-Snap-Deck", DEFAULT_DECK))
+            elif self.path == "/api/stop":
+                dashboard.stop()
+            else:
+                return self.respond(404, {})
         except (ValueError, OSError) as exc:
             return self.respond(409, {"message": str(exc)})
         self.respond(200, {"ok": True})

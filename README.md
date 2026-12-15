@@ -2,6 +2,8 @@
 
 A macOS card placement agent for **Marvel SNAP** that reads live game state from the screen, ranks card plays with a trainable policy, and executes drag-and-drop moves via macOS input events.
 
+![Live Match Demo](assets/demo.gif)
+
 ## Features
 
 - **Screen Reading & Vision (`src/vision/`)**: Captures the SNAP window and parses game phase, turn counter, energy, lane scores, lane access, hand cards, revealed opponent cards, and cross-turn board memory (`BoardMemory`) using OpenCV, badge templates (`config/badges.npz`), deck/opponent signatures (`config/deck_signatures.npz`, `config/opponent_signatures.npz`), and macOS Vision OCR (with offline OpenCV fallback via `config/ocr_labels.npz`).
@@ -114,7 +116,9 @@ labels in `tests/fixtures/hand-labels.jsonl`. It requires the original local
 1. Open SNAP on the Mac desktop. Pick the deck and game mode in the game.
 2. Double-click `SNAP-Web.command` in Finder. Keep Terminal open. If the browser
    does not open, go to [localhost:8765](http://localhost:8765/).
-3. Once all four checks pass, click **เล่น 1 แมตช์**. The bot uses the selected
+3. Pick **Ka-Zar** (default) or **Dino Tempo** in **แผนการเล่น** to match the
+   deck in SNAP. The selector changes the bot's strategy only and locks during a match.
+   Once all four checks pass, click **เล่น 1 แมตช์**. The bot uses the selected
    mode, including any Ranked stakes, with the local `runs/policy-opponent.npz`.
    Keep SNAP in front while the bot controls the mouse.
 4. **หยุดบอต** stops automation. It does not cancel matchmaking or retreat.
@@ -127,10 +131,44 @@ To start the dashboard manually from the project directory, run
 confirmed placements, and lane scores from the latest decision. The displayed
 scores can precede the final reveal. Cube changes remain pending until verified.
 The log for each web run is saved beside its trace folder as `<trace-name>.log`.
+Each new decision records the strategy in `deck`. Older logs without this field
+remain unlabeled. Restart the dashboard process after updating its Python code.
+
+#### Ka-Zar strategy
+
+The dashboard shows the selected deck's twelve cards under the readiness
+checks. The supplied deck code and list are in [config/kazar-deck.txt](config/kazar-deck.txt).
+Select the matching deck in SNAP. The hand reader has artwork references for
+11 of the 12 cards in this list. Sword Master and unrecognized variants rely
+on name OCR. The planner uses the Cost and Power shown on the current badges.
+
+With a recognized hand, the planner compares sequences of legal plays for the
+current turn, keeping up to 24 prefixes at each depth. It scores two-lane
+leads, early setup cards, discard risks and the existing model's first-move
+estimate. The score is a heuristic. No new checkpoint is required. Only the
+first move is executed, and the bot reads the screen again before continuing.
+
+- `kazar_plan` records the planned sequence, score, projected margins, possible
+  discards and remaining hand size range. Each slot is one-based in the hand
+  **at that step**. The original checkpoint estimate is still in `chosen_q`.
+- `zoo_projections` estimates each individual choice followed by End Turn.
+  It tracks Ka-Zar and Blue Marvel buffs, Ant-Man, Angela, Bishop, Strong Guy
+  and Squirrel Girl. Squirrels can fill a lane but do not trigger play effects.
+  The vision reader checks new slots for matching artwork after the reveal.
+- At Dark Dimension, the Ka-Zar planner reserves occupied slots and keeps
+  confirmed plays from prior turns in `deferred_plays`. It counts their Power
+  and effects in the final projection after ordinary plays resolve. It drops
+  this history if the location changes or too few face-down slots remain.
+  The projection excludes unknown hidden cards on either side.
+- Blade and Sword Master resolve after all staged cards leave the hand.
+  Sword Master uses visible hand costs. Unknown costs and multiple possible
+  targets produce branches. A new Strong Guy bonus requires every branch to
+  finish with at most one card. Enemy plays and unexpected card generation
+  can still change the outcome.
 
 #### Direct launch
 
-On macOS, select the deck and mode in SNAP, then double-click `Play-SNAP.command`
+On macOS, select Ka-Zar and the game mode in SNAP, then double-click `Play-SNAP.command`
 in Finder. Press Return to queue one match with `runs/policy-opponent.npz`.
 The launcher uses the project's `.venv` and saves a timestamped trace under
 `runs/`. Keep SNAP in front while it plays. Press Ctrl+C at the prompt to cancel.
@@ -439,6 +477,7 @@ Single-image inspection has no placement history.
 
 Key `play` options:
 - `--model PATH`: Path to a trained `.npz` checkpoint (default: `runs/policy.npz`)
+- `--deck kazar` or `--deck dino-tempo` selects the strategy for `play` and `inspect`. The default is `kazar`.
 - `--config PATH`: Path to ROI config (default: `config/rois.yaml`)
 - `--timeout SECONDS`: Overall timeout (default: `480`)
 - `--wait SECONDS`: Stop after this many seconds without progress (default: `45`)
@@ -487,6 +526,7 @@ python3 -m unittest discover -s tests
 │   ├── deck_signatures.npz    # Friendly hand card identity signatures
 │   ├── opponent_signatures.npz # Opponent board art and power digit templates
 │   ├── ocr_labels.npz         # Offline OpenCV OCR templates for inspect/replay
+│   ├── kazar-deck.txt         # Default Ka-Zar deck and import code
 │   └── dino-tempo-deck.txt    # Reference deck list (Dino Tempo)
 ├── src/
 │   ├── core/                  # Game state, card effects, policy, drills, macOS window lookup

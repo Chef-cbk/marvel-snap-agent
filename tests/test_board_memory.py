@@ -87,6 +87,30 @@ class BoardMemoryTests(unittest.TestCase):
         self.assertEqual(tracked.observation.my_cards, tuple(l.my_cards for l in tracked.lanes))
         return tracked
 
+    def test_dark_dimension_retains_only_confirmed_face_down_plays(self):
+        frame = np.zeros_like(self.friendly[0])
+        iceman = Play(3, 0, 1, 2, "iceman")
+        angela = Play(2, 0, 2, 3, "angela")
+
+        def observe(turn, count, staged=(), location="dark_dimension"):
+            lane = LaneState(0, my_card_count=count, location_id=location)
+            state = decision(turn, (lane, LaneState(1), LaneState(2)))
+            obs = replace(state.observation, deck="kazar", staged=staged, locations=(location, None, None))
+            result = self.memory.update(replace(state, observation=obs), frame).observation
+            self.assertEqual(result.my_cards[0], ())
+            return result.deferred
+
+        self.assertEqual(observe(1, 0), ())
+        self.assertEqual(observe(1, 1, (iceman,)), ())
+        self.assertEqual(observe(2, 1), (iceman,))
+        self.assertEqual(observe(2, 2, (angela,)), (iceman,))
+        self.assertEqual(observe(3, 2), (iceman, angela))
+        self.assertEqual(observe(3, 2), (iceman, angela))
+        self.assertEqual(observe(4, 1), ())
+        self.assertEqual(observe(4, 2, (angela,)), ())
+        self.assertEqual(observe(5, 2, location=None), ())
+        self.assertEqual(observe(6, 2), ())
+
     def test_confirmed_armor_activates_after_reveal_and_stops_when_gone(self):
         before, after = self.friendly[:2]
         hand = np.zeros_like(before)
@@ -292,6 +316,24 @@ class BoardMemoryTests(unittest.TestCase):
         state = self.allies(ambiguous, 2)
         self.assertEqual(state.lanes[2].visible_ally_slots, (0, 1))
         self.assertEqual([len(l.my_cards) for l in state.lanes], [1, 1, 0])
+
+    @patch("src.vision.ocr._retry_at", float("inf"))
+    def test_squirrel_girl_needs_confirmed_play_and_matching_art_in_other_lanes(self):
+        before, after = self.park[1:]
+        hidden = after.copy()
+        hidden[390:513, 252:379] = 0  # No Central Park trigger in this replay.
+        for location, expected in ((None, (0, 1, 1)), ("knowhere", (0, 0, 0))):
+            self.memory.reset()
+            state = decision(1, self.reader.read_lane_access(before, 1))
+            obs = replace(state.observation, deck="kazar", staged=(Play(0, 0, 1, 2, "squirrel_girl"),),
+                          locations=(location, None, None), occupied_by_lane=(1, 0, 0))
+            self.memory.update(replace(state, observation=obs), before)
+            revealed = self.allies(hidden, 2)
+            self.assertEqual(tuple(map(len, revealed.observation.my_cards)), expected)
+            for lane in lane_access_record(revealed.lanes):
+                for card in lane["my_cards"]:
+                    self.assertEqual((card["card_id"], card["generated_by_card_id"]), ("squirrel", "squirrel_girl"))
+                    self.assertNotIn("generated_by_location_id", card)
 
     @patch("src.vision.ocr._retry_at", float("inf"))
     def test_squirrel_art_alone_does_not_prove_a_location_spawn(self):

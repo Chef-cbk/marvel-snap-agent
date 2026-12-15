@@ -8,7 +8,7 @@ from pathlib import Path
 
 import numpy as np
 
-from src.core.effects import CARDS
+from src.core.effects import CARDS, DECK_NAMES, DEFAULT_DECK
 from src.core.policy import (
     FEATURE_COUNT, FEATURE_VERSION, OPPONENT_FEATURE_VERSION, ORDER_FEATURE_VERSION, Policy,
 )
@@ -65,6 +65,8 @@ def parse_args() -> argparse.Namespace:
         command.add_argument("--drill", choices=DRILLS, default="allocation")
     for command in (inspect, play):
         command.add_argument("--config", type=Path, default=ROOT / "config/rois.yaml")
+        command.add_argument("--deck", choices=DECK_NAMES, default=DEFAULT_DECK,
+                             help="Bot strategy only. Select the same deck in SNAP before playing.")
     args = parser.parse_args()
     if args.model is None:
         args.model = DRILL_MODELS.get(getattr(args, "drill", None), DEFAULT_MODEL)
@@ -148,7 +150,7 @@ def main() -> None:
     with args.config.open(encoding="utf-8") as config_file:
         reader = ScreenReader(
             yaml.safe_load(config_file), templates, CardIdentity(ROOT / "config/deck_signatures.npz"),
-            OpponentBoardReader(ROOT / "config/opponent_signatures.npz"),
+            OpponentBoardReader(ROOT / "config/opponent_signatures.npz"), deck=args.deck,
         )
     if args.command == "play":
         play_match(
@@ -165,6 +167,7 @@ def main() -> None:
     state = reader.read(image)
     observation = state.observation
     report = {
+        "deck": args.deck,
         "phase": state.phase.value, "button": state.button, "turn": state.turn,
         "max_turn": state.max_turn, "final_turn": state.final_turn, "result": state.result,
         "energy": observation.energy if observation else None,
@@ -182,8 +185,11 @@ def main() -> None:
         ],
     }
     if observation and args.model.is_file():
-        action, score = Policy.load(args.model).rank(observation)[0]
+        ranked, plan = Policy.load(args.model).rank_with_plan(observation)
+        action, score = ranked[0]
         report["proposal"] = {"action": describe_action(action), "value": round(score, 3)}
+        if plan is not None:
+            report["kazar_plan"] = plan
     print(json.dumps(report, indent=2))
 
 

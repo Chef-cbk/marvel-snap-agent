@@ -44,7 +44,9 @@
         <path fill="#d8fff4" d="M265 24L269 40L285 44L269 48L265 64L261 48L245 44L261 40Z M29 197L32 207L42 210L32 213L29 223L26 213L16 210L26 207Z M274 218L277 228L287 231L277 234L274 244L271 234L261 231L271 228Z"/>
       </svg>
       <div class="copy">
-        <div class="eyebrow">DINO TEMPO <span>·</span> OPPONENT POLICY</div>
+        <label class="strategy">แผนการเล่น
+          <select id="deckChoice" disabled><option>รอข้อมูล</option></select>
+        </label>
         <h1 id="headline">กำลังตรวจระบบ</h1>
         <p id="hint">เปิด SNAP ไว้ที่หน้า Main แล้วเลือกเด็คและโหมดในเกม</p>
         <button id="action" disabled>
@@ -62,6 +64,10 @@
         <li>การควบคุมเมาส์ <span id="mouse">รอตรวจ</span></li>
         <li>โมเดล <b>policy-opponent</b><span id="model">รอตรวจ</span></li>
       </ul>
+      <details id="deckInfo" hidden>
+        <summary id="deckLabel"></summary>
+        <div id="deckCards"></div>
+      </details>
     </aside>
   </section>
   <div role="alert" id="message" hidden></div>

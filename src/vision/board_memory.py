@@ -6,6 +6,7 @@ import cv2
 import numpy as np
 
 from src.core.effects import LOCATIONS
+from src.core.kazar import zoo_projection
 from src.core.policy import Play
 from src.core.state import GamePhase, RevealedCard
 from src.vision.opponent_board import BADGE_Y_OFFSETS, board_art_signature, board_badge
@@ -87,6 +88,8 @@ class BoardMemory:
         self._counts: dict[int, int] = {}
         self._locations: dict[int, str | None] = {}
         self._staged: tuple[Play, ...] = ()
+        self._deferred: tuple[Play, ...] = ()
+        self._expected_squirrels = (0, 0, 0)
         self._turn: int | None = None
         self._final = False
 
@@ -164,7 +167,7 @@ class BoardMemory:
         # Savage Land needs two independent matches in its own lane.
         return [key for slots in by_lane.values() if len(slots) == per_lane for key in slots]
 
-    def _track_location_cards(
+    def _track_generated_cards(
         self, current: dict[Slot, _Track], areas: dict[Slot, np.ndarray], blurred: np.ndarray,
         matches: dict[Slot, Slot], counts: dict[int, int], locations: dict[int, str | None],
     ) -> None:
@@ -220,6 +223,18 @@ class BoardMemory:
                 self._next_ally_id += 1
                 current[target] = replace(current[target], card=card)
 
+        # A prediction alone cannot identify a card. Require new slots with
+        # matching art, and never overwrite a tracked copy or location token.
+        for lane, amount in enumerate(self._expected_squirrels):
+            if not amount:
+                continue
+            candidates = {key for key in added if key[0] == lane and current[key].card.card_id is None}
+            for target in self._match_tokens(blurred, candidates, "squirrel", amount):
+                card = RevealedCard(target[1], "squirrel", None, track_id=self._next_ally_id,
+                                    generated_by_card_id="squirrel_girl")
+                self._next_ally_id += 1
+                current[target] = replace(current[target], card=card)
+
     def _update_allies(
         self, state: ScreenState, frame: np.ndarray, blurred: np.ndarray, new_turn: bool,
     ) -> ScreenState:
@@ -264,8 +279,20 @@ class BoardMemory:
                 pending = True
             current[key] = _Track(card, art, pending)
         locations = {lane.lane_id: lane.location_id for lane in state.lanes}
+        # Dark Dimension hides the artwork on the next turn. Keep only
+        # confirmed plays while the same lane still has enough hidden slots.
+        if new_turn:
+            self._deferred += self._staged
+        hidden_lanes = {
+            lane.lane_id for lane in state.lanes
+            if state.observation.deck == "kazar" and lane.location_id == "dark_dimension"
+            and self._locations.get(lane.lane_id) == lane.location_id
+            and lane.my_card_count - len(lane.visible_ally_slots)
+            >= sum(p.lane == lane.lane_id for p in self._deferred)
+        }
+        self._deferred = tuple(p for p in self._deferred if p.lane in hidden_lanes)
         if new_turn and not staged:
-            self._track_location_cards(current, areas, blurred, matches, counts, locations)
+            self._track_generated_cards(current, areas, blurred, matches, counts, locations)
         self._locations = locations
         self._allies, self._counts, self._staged = current, counts, staged
 
@@ -280,7 +307,11 @@ class BoardMemory:
             for lane in state.lanes
         )
         lanes = tuple(replace(lane, my_cards=own) for lane, own in zip(state.lanes, allies, strict=True))
-        return replace(state, lanes=lanes, observation=replace(state.observation, my_cards=allies))
+        observation = replace(state.observation, my_cards=allies, deferred=self._deferred)
+        self._expected_squirrels = (0, 0, 0)
+        if observation.deck == "kazar" and any(p.card_id == "squirrel_girl" for p in staged):
+            self._expected_squirrels = zoo_projection(observation, staged, None).squirrels_by_lane
+        return replace(state, lanes=lanes, observation=observation)
 
     def _search_areas(
         self, frame: np.ndarray, blurred: np.ndarray, cards: dict[Slot, RevealedCard],

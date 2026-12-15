@@ -25,6 +25,12 @@ class HandCard:
 
 
 @dataclass(frozen=True)
+class HeldCard:
+    card_id: str | None
+    cost: int | None
+
+
+@dataclass(frozen=True)
 class CardPlayRestriction:
     stat: Literal["cost", "power"]
     comparison: Literal["at_most", "at_least", "equal"]
@@ -51,6 +57,7 @@ class RevealedCard:
     rechecked_badge: bool = False
     copied_from_track_id: int | None = None
     generated_by_location_id: str | None = None
+    generated_by_card_id: str | None = None
 
 
 @dataclass

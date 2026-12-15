@@ -37,8 +37,9 @@ function drawMatch() {
     (outcome && outcome !== "เสมอ" ? " loss" : ""));
   el("cubes").textContent = match.cubes == null ? (outcome ? "ยังไม่ยืนยัน Cube" : "— Cube")
     : (match.cubes > 0 ? "+" : "") + match.cubes + " Cube";
-  el("turn").textContent = match.scores.length
-    ? "แต้มก่อนตัดสินใจล่าสุด · เทิร์น " + (match.turn ?? "สุดท้าย") : "รอข้อมูลแต้มจากเกม";
+  const deck = snapshot.decks[match.deck];
+  el("turn").textContent = (deck ? deck + " · " : "") + (match.scores.length
+    ? "แต้มก่อนตัดสินใจล่าสุด · เทิร์น " + (match.turn ?? "สุดท้าย") : "รอข้อมูลแต้มจากเกม");
   el("lanes").replaceChildren(...lanes.map((lane, index) => {
     const data = match.scores[index];
     const box = node("div", lane, "lane");
@@ -75,6 +76,21 @@ function drawHistory() {
 function render() {
   const {state, checks, message, matches} = snapshot;
   const running = active(state);
+  const picker = el("deckChoice");
+  if (!picker.dataset.loaded) {
+    picker.replaceChildren(...Object.entries(snapshot.decks).map(([id, name]) => new Option(name, id)));
+    picker.value = snapshot.deck;
+    picker.dataset.loaded = "1";
+  }
+  if (running) picker.value = snapshot.deck;
+  picker.disabled = pending || running;
+  const cards = snapshot.deck_cards?.[picker.value] || [];
+  el("deckInfo").hidden = !cards.length;
+  if (el("deckInfo").dataset.deck !== picker.value) {
+    el("deckInfo").dataset.deck = picker.value;
+    el("deckLabel").textContent = snapshot.decks[picker.value] + " · ดูการ์ด " + cards.length + " ใบ";
+    el("deckCards").replaceChildren(...cards.map(name => node("span", name)));
+  }
   const ok = Object.values(checks).filter(Boolean).length;
   const ready = ok === 4;
   el("connection").textContent = "เชื่อมต่อ localhost";
@@ -94,7 +110,7 @@ function render() {
                     error:"บอตหยุดทำงาน", stopped:"หยุดบอตแล้ว", finished:"จบแมตช์แล้ว"};
   el("headline").textContent = headings[state] || (ready ? "พร้อมเริ่มแมตช์" : "เตรียมก่อนเล่น");
   el("hint").textContent = running ? "ให้ SNAP อยู่ด้านหน้า บอตจะหยุดถ้าเกมเสียโฟกัส"
-    : problem || "เลือกเด็คและโหมดที่หน้า Main ในเกม บอตจะเล่นให้ 1 แมตช์";
+    : problem || "เลือกเด็ค " + snapshot.decks[picker.value] + " ที่หน้า Main ในเกมให้ตรงกับแผนก่อนเริ่ม";
   el("note").textContent = running || state === "stopped"
     ? "หยุดบอตแล้วต้องเล่นแมตช์ที่ค้างอยู่ต่อเอง" : "ถ้าเลือก Ranked ผลการเล่นจะมีผลต่อ Cube";
   el("actionIcon").setAttribute("d", running ? "M3 3H15V15H3Z" : "M4 2L16 9L4 16Z");
@@ -123,23 +139,30 @@ async function refresh() {
     el("connection").textContent = "ขาดการเชื่อมต่อ";
     el("connection").className = "connection";
     el("action").disabled = true;
+    el("deckChoice").disabled = true;
     el("headline").textContent = "ติดต่อเซิร์ฟเวอร์ไม่ได้";
-    el("hint").textContent = "ตรวจหน้าต่าง Terminal ที่เปิด SNAP-Web.command";
+    el("hint").textContent = snapshot && !snapshot.decks
+      ? "ปิดเซิร์ฟเวอร์เดิมด้วย Ctrl+C แล้วเปิด SNAP-Web.command อีกครั้ง"
+      : "ตรวจหน้าต่าง Terminal ที่เปิด SNAP-Web.command";
     notify("หากบอตกำลังเล่นอยู่และต้องการหยุด ให้กด Ctrl+C ใน Terminal");
   } finally {
     busy = false;
   }
 }
 el("match").addEventListener("change",drawMatch);
+el("deckChoice").addEventListener("change",render);
 el("action").addEventListener("click",async () => {
   if (!connected || pending || el("action").disabled) return;
   pending = true;
   el("action").disabled = true;
+  el("deckChoice").disabled = true;
   const action = active(snapshot.state) ? "stop" : "start";
   el("label").textContent = action === "start" ? "กำลังเริ่ม…" : "กำลังหยุด…";
   let issue;
   try {
-    const response = await fetch("/api/" + action, {method:"POST", headers:{"X-Snap-Control":"1"},
+    const headers = {"X-Snap-Control":"1"};
+    if (action === "start") headers["X-Snap-Deck"] = el("deckChoice").value;
+    const response = await fetch("/api/" + action, {method:"POST", headers,
                                                     signal:AbortSignal.timeout(5000)});
     if (!response.ok) issue = (await response.json()).message || "ส่งคำสั่งไม่สำเร็จ";
   } catch {

@@ -46,6 +46,8 @@ def _ally_record(card: RevealedCard) -> dict:
         record["copied_from_track_id"] = card.copied_from_track_id
     if card.generated_by_location_id is not None:
         record["generated_by_location_id"] = card.generated_by_location_id
+    if card.generated_by_card_id is not None:
+        record["generated_by_card_id"] = card.generated_by_card_id
     return record
 
 
@@ -85,7 +87,7 @@ def projection_records(observation: Observation | None) -> dict:
     records = {
         "baxter_projections": [], "devil_dinosaur_projections": [],
         "location_power_projections": [], "sunspot_projections": [], "ironheart_projections": [],
-        "spider_woman_projections": [], "shang_chi_projections": [],
+        "spider_woman_projections": [], "shang_chi_projections": [], "zoo_projections": [],
     }
     if observation is None:
         return records
@@ -109,6 +111,11 @@ def projection_records(observation: Observation | None) -> dict:
             })
         if projection.dinosaur:
             records["devil_dinosaur_projections"].append({**record, **asdict(projection.dinosaur)})
+        if projection.zoo:
+            records["zoo_projections"].append({
+                **record, **asdict(projection.zoo), "bonus_by_lane": projection.zoo.bonus_by_lane,
+                "played_power": projection.played_power,
+            })
         if projection.sunspot:
             records["sunspot_projections"].append({
                 **record, **asdict(projection.sunspot), "played_power": projection.played_power,
@@ -167,7 +174,10 @@ def decision_record(
         reason = "all_detected_placements_blocked"
 
     return {
+        "deck": observation.deck,
         "turn": "final" if state.final_turn else state.turn,
+        "turn_number": observation.turn_number,
+        "remaining_turns": observation.remaining_turns,
         "button_ocr": state.button,
         "energy_read": state.energy_from_ui,
         "energy_used": observation.energy,
@@ -181,6 +191,10 @@ def decision_record(
         "location_bonuses": location_bonus_records(observation),
         **projection_records(replace(observation, plays=tuple(offered_plays))),
         "lane_access": lane_access_record(state.lanes),
+        "deferred_plays": [
+            {"lane": placed.lane + 1, "power_at_placement": placed.power, **card_record(placed.card_id)}
+            for placed in observation.deferred
+        ],
         "staged_plays": [
             {"order": order, "lane": placed.lane + 1, "slot_at_placement": placed.slot + 1,
              "cost_at_placement": placed.cost, "power_at_placement": placed.power,
@@ -541,12 +555,20 @@ def play_match(
             candidates = () if turn == submitted_turn else tuple(
                 p for p in detailed.observation.plays if (p.slot, p.lane) not in blocked_plays
             )
-            ranked = policy.rank(replace(detailed.observation, plays=candidates))
+            decision_state = replace(detailed.observation, plays=candidates)
+            plan = None
+            if decision_state.deck == "kazar":
+                ranked, plan = policy.rank_with_plan(decision_state)
+            else:
+                ranked = policy.rank(decision_state)
             action, score = ranked[0]
             turn_label = "final" if state.final_turn else str(state.turn)
             print(f"Turn {turn_label}, energy {observation.energy}: {describe_action(action)} (Q={score:.3f})", flush=True)
             decision_number += 1
             record = decision_record(detailed, ranked, turn == submitted_turn, lane_score_reads)
+            if plan is not None:
+                record["kazar_plan"] = plan
+                record["reason"] = "kazar_turn_plan"
             record["decision"] = decision_number
             record["blocked_card_lane_pairs"] = [
                 {"slot": slot + 1, "lane": lane + 1} for slot, lane in sorted(blocked_plays)

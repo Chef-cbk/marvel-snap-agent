@@ -9,7 +9,8 @@ from tempfile import NamedTemporaryFile
 import numpy as np
 
 from src.core.effects import CARDS, LOCATIONS, LocationBonus
-from src.core.state import RevealedCard
+from src.core.kazar import ZooProjection, plan_turn, zoo_projection
+from src.core.state import HeldCard, RevealedCard
 
 
 @dataclass(frozen=True)
@@ -39,10 +40,34 @@ class Observation:
     my_cards: tuple[tuple[RevealedCard, ...], ...] = ((), (), ())
     location_bonuses: tuple[LocationBonus, ...] = ()
     occupied_by_lane: tuple[int, int, int] | None = None
+    deck: str | None = None
+    hand_cards: tuple[HeldCard, ...] = ()
+    turn_number: int | None = None
+    # Confirmed placements from earlier turns that have not revealed yet.
+    deferred: tuple[Play, ...] = ()
+
+    def waits_for_end(self, lane: int) -> bool:
+        return self.deck == "kazar" and self.remaining_turns > 1 and self.locations[lane] == "dark_dimension"
 
     @property
     def actions(self) -> tuple[Action, ...]:
         return (*self.plays, END_TURN)
+
+    def reveal_count(self, lane: int, earlier: tuple[Play, ...]) -> int:
+        return 0 if _reveal_blocked(self, lane, earlier) else _reveal_repeats(self, lane, earlier)
+
+    def ongoing_enabled(self, lane: int) -> bool:
+        return _location_kind(self, lane) not in ("suppress_ongoing", "disable_card_text")
+
+    def capacity(self, lane: int) -> int:
+        location = LOCATIONS.get(self.locations[lane])
+        return location.effect.limit if location and location.effect.kind == "limit_board_slots" else 4
+
+    def revealed_count(self, lane: int) -> int:
+        count = len(self.my_cards[lane])
+        if self.occupied_by_lane is not None:
+            count = max(count, self.occupied_by_lane[lane] - sum(p.lane == lane for p in self.staged))
+        return count
 
 
 FEATURE_VERSION = 1
@@ -93,8 +118,7 @@ def _location_kind(state: Observation, lane: int) -> str | None:
 
 def _ongoing_kind(state: Observation, lane: int, card_id: str | None) -> str | None:
     card = CARDS.get(card_id)
-    if (card and card.effect.timing == "ongoing"
-            and _location_kind(state, lane) not in ("suppress_ongoing", "disable_card_text")):
+    if card and card.effect.timing == "ongoing" and state.ongoing_enabled(lane):
         return card.effect.kind
     return None
 
@@ -209,7 +233,7 @@ class SunspotProjection:
 
 def sunspot_projections(state: Observation) -> dict[Action, SunspotProjection]:
     """Add only this turn's gain for each active friendly Sunspot."""
-    active = tuple(_location_kind(state, lane) != "disable_card_text" for lane in range(3))
+    active = tuple(_location_kind(state, lane) not in ("disable_card_text", "delay_reveal") for lane in range(3))
     counts = [
         sum(card.card_id == "sunspot" for card in cards) if active[lane] else 0
         for lane, cards in enumerate(state.my_cards)
@@ -269,13 +293,9 @@ class IronheartProjection:
 
 
 def _ironheart_reveals(state: Observation, queue: tuple[Play, ...]) -> tuple[IronheartReveal, ...]:
-    counts = [len(cards) for cards in state.my_cards]
+    counts = [state.revealed_count(lane) for lane in range(3)]
     unlocated = 0
-    if state.occupied_by_lane is not None:
-        # The screen includes staged cards, even those that reveal after Ironheart.
-        for lane, occupied in enumerate(state.occupied_by_lane):
-            counts[lane] = max(counts[lane], occupied - sum(p.lane == lane for p in state.staged))
-    else:
+    if state.occupied_by_lane is None:
         # An aggregate count alone cannot tell us which lane receives a buff.
         unlocated = max(0, state.revealed_allies - sum(counts))
     reveals = []
@@ -283,7 +303,7 @@ def _ironheart_reveals(state: Observation, queue: tuple[Play, ...]) -> tuple[Iro
         lane = play.lane
         if play.card_id == "ironheart":
             earlier = queue[:index]
-            triggers = 0 if _reveal_blocked(state, lane, earlier) else _reveal_repeats(state, lane, earlier)
+            triggers = state.reveal_count(lane, earlier)
             random = triggers > 0 and sum(counts) + unlocated > CARDS["ironheart"].effect.limit
             reveals.append(IronheartReveal(index + 1, lane, tuple(counts), triggers, random, unlocated))
         counts[lane] += 1
@@ -323,6 +343,7 @@ class ActionProjection:
     staged_location_changes: tuple[int, int, int] = (0, 0, 0)
     sunspot: SunspotProjection | None = None
     ironheart: IronheartProjection | None = None
+    zoo: ZooProjection | None = None
     staged_reductions_by_lane: tuple[int, int, int] = (0, 0, 0)
     staged_destroyed_power_by_lane: tuple[int, int, int] = (0, 0, 0)
 
@@ -377,7 +398,8 @@ def action_projections(state: Observation) -> tuple[ActionProjection, dict[Play,
     losses = {p: _enemy_losses(state, p) for p in state.plays if p.card_id in enemy_effects}
     pending_loss = any(p.card_id in enemy_effects for p in state.staged)
     drain_lanes = {lane for lane in range(3) if _continuous_drain(state, lane)}
-    include_queue = bool(dinos or sunspots or ironhearts or losses or pending_loss)
+    zoo = state.deck == "kazar"
+    include_queue = bool(zoo or dinos or sunspots or ironhearts or losses or pending_loss)
     if not (bonus or drain_lanes or include_queue):
         return ActionProjection(state.margins), {}
 
@@ -386,6 +408,8 @@ def action_projections(state: Observation) -> tuple[ActionProjection, dict[Play,
     staged_reductions = [0, 0, 0]
     staged_destroyed = [0, 0, 0]
     for index, play in enumerate(state.staged):
+        if state.waits_for_end(play.lane):
+            continue
         if play.card_id in enemy_effects:
             # Later reveals cannot block or change the targets of an earlier play.
             prior = replace(state, staged=state.staged[:index])
@@ -422,7 +446,7 @@ def action_projections(state: Observation) -> tuple[ActionProjection, dict[Play,
         power = None
         # A missing badge still changes hand size. Keep the model's cost-based
         # estimate out of the totals both before and after staging that play.
-        if action is not None:
+        if action is not None and not state.waits_for_end(action.lane):
             if action.power is not None:
                 power = dino.played_power if dino and dino.played_power is not None else action.power + adjustment
                 margins[action.lane] += power
@@ -435,6 +459,13 @@ def action_projections(state: Observation) -> tuple[ActionProjection, dict[Play,
                 margins[lane] += gain
             if power is not None:
                 power += sunspot.played_bonus
+
+        buffs = zoo_projection(state, queue, action) if zoo else None
+        if buffs:
+            for lane, gain in enumerate(buffs.bonus_by_lane):
+                margins[lane] += gain
+            if power is not None:
+                power += buffs.played_bonus
 
         original = _signed_bonus(bonus, state.margins[source]) if bonus else 0
         before = _baxter_value(bonus, baseline) if bonus and baseline else original
@@ -464,7 +495,7 @@ def action_projections(state: Observation) -> tuple[ActionProjection, dict[Play,
         else:
             final = resolve((0, 0, 0))
         result = ActionProjection(
-            final, None, destroyed, reduced, dino, played_power=power, ironheart=ironheart,
+            final, None, destroyed, reduced, dino, played_power=power, ironheart=ironheart, zoo=buffs,
             location_power_change=adjustment, staged_location_changes=tuple(staged_changes), sunspot=sunspot,
             staged_reductions_by_lane=tuple(staged_reductions),
             staged_destroyed_power_by_lane=tuple(staged_destroyed),
@@ -481,7 +512,7 @@ def action_projections(state: Observation) -> tuple[ActionProjection, dict[Play,
                 and (p.power is not None or baseline.staged_location_changes[p.lane])}
     return baseline, {
         p: project(p, baseline) for p in state.plays
-        if (pending_loss or p in losses or p in baxter_plays or p in dinos
+        if (zoo or pending_loss or p in losses or p in baxter_plays or p in dinos
             or p in sunspots or p in ironhearts or p in affected)
     }
 
@@ -719,6 +750,12 @@ class Policy:
             finally:
                 temp_path.unlink(missing_ok=True)
 
-    def rank(self, state: Observation) -> list[tuple[Action, float]]:
+    def rank_with_plan(self, state: Observation) -> tuple[list[tuple[Action, float]], dict | None]:
         values = action_features(state, self.feature_version) @ self.weights
-        return sorted(zip(state.actions, map(float, values)), key=lambda item: item[1], reverse=True)
+        ranked = sorted(zip(state.actions, map(float, values)), key=lambda item: item[1], reverse=True)
+        if state.deck == "kazar":
+            return plan_turn(state, ranked, action_projections)
+        return ranked, None
+
+    def rank(self, state: Observation) -> list[tuple[Action, float]]:
+        return self.rank_with_plan(state)[0]

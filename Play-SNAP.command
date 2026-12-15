@@ -7,7 +7,8 @@ if [[ ! -x .venv/bin/python || ! -f runs/policy-opponent.npz ]]; then
     exit 1
 fi
 
-print "เปิด SNAP ที่หน้า Main แล้วเลือกเด็คและโหมดที่ต้องการ"
+print "เปิด SNAP ที่หน้า Main แล้วเลือกเด็ค Ka-Zar และโหมดที่ต้องการ"
+print "ถ้าต้องการเล่น Dino Tempo ให้เลือกแผนใน SNAP-Web.command"
 print "บอตจะควบคุมเมาส์และเล่น 1 แมตช์ ถ้าเลือก Ranked จะมีผลต่อ Cube"
 print "กด Enter เพื่อเริ่ม หรือ Ctrl+C เพื่อยกเลิก"
 read -r reply || exit 1
@@ -17,4 +18,4 @@ trace_dir="runs/trace_$(date +%Y%m%d_%H%M%S)"
 print "เมื่อเริ่มเกมแล้วให้คงหน้าต่าง SNAP ไว้ด้านหน้า"
 print "บันทึกภาพและผลที่ $trace_dir"
 exec .venv/bin/python snap.py play --execute --queue \
-    --model runs/policy-opponent.npz --trace-dir "$trace_dir"
+    --deck kazar --model runs/policy-opponent.npz --trace-dir "$trace_dir"

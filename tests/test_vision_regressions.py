@@ -833,6 +833,50 @@ class VisionRegressions(unittest.TestCase):
         frame[726:749, 401:419] = 0
         self.assertEqual(len(read_hand(frame, self.config, read_numbers=False)), 6)
 
+    def test_kazar_hand_names_costs_and_power_without_ocr(self):
+        # 174824 decisions 003, 005, 008, 010, 012 and 160441 decision 010.
+        *strips, vulture = np.split(cv2.imread(str(FIXTURES / "kazar-hands.png")), 7)
+        expected = (
+            [("angela", 2, 3), ("squirrel_girl", 1, 2)],
+            [("squirrel_girl", 1, 2), ("ant_man", 1, 1)],
+            [("ka_zar", 4, 6), ("america_chavez", 1, 2)],
+            [("blue_marvel", 5, 4), ("america_chavez", 1, 2), ("bishop", 3, 2)],
+            [("america_chavez", 1, 2), ("bishop", 3, 2), ("strong_guy", 3, 4)],
+            [("sentinel", 1, 3), ("sentinel", 1, 3), ("blade", 0, 3)],
+        )
+        identity = CardIdentity(ROOT / "config/deck_signatures.npz")
+        frame = np.zeros((936, 631, 3), dtype=np.uint8)
+        for i, (strip, labels) in enumerate(zip(strips, expected, strict=True)):
+            frame[697:839, 122:511] = strip
+            with self.subTest(index=i), patch("src.vision.screen_reader.number", return_value=None):
+                hand = read_hand(frame, self.config, read_numbers=True, templates=self.templates)
+                self.assertEqual([(identity.read(frame, c), c.cost, c.power) for c in hand if c.playable], labels)
+        # The Blade reference also matches part of Vulture's wing (153659, 008).
+        frame[697:839, 122:511] = vulture
+        hand = read_hand(frame, self.config, read_numbers=False)
+        first_playable = next(card for card in hand if card.playable)
+        self.assertEqual(identity.read(frame, first_playable), "vulture")
+
+    def test_kazar_white_badges_keep_faint_signs_and_leading_digits(self):
+        strips = np.split(cv2.imread(str(FIXTURES / "kazar-hands.png")), 7)
+        for index, x, y, radius in ((1, 480, 725, 10), (3, 434, 721, 9), (4, 344, 717, 10)):
+            dx, dy = radius + 4, radius + 8
+            shield = strips[index][y - 697 - dy:y - 697 + dy + 1, x - 122 - dx:x - 122 + dx + 1]
+            for color in ((198, 198, 198), (155, 235, 255)):
+                for mark in (np.s_[17:19, 6:11], np.s_[12:24, 7:10]):
+                    partial = shield.copy()
+                    partial[mark] = color
+                    with self.subTest(index=index, color=color, mark=mark):
+                        self.assertIsNone(badge_number(partial, dx, dy, radius, "power", -9, 40,
+                                                       self.templates, use_ocr=False))
+
+    def test_dark_dimension_ocr_does_not_lock_placements(self):
+        rule = "CARDSTHERE ARE,NOT REVEALED UNTIL THE GAME ENDS."
+        for title in ("DARK DIMENSION", "DARK DIMENSION:", "DATK DIMENSION"):
+            self.assertEqual(location_identity([title, rule])[0], "dark_dimension")
+        self.assertIsNone(location_identity(["DATK DIMENSION"])[0])
+        self.assertNotIn("dark_dimension", LOCATION_CARD_RESTRICTIONS)
+
     def test_replay_reads_shang_chi_at_edge_of_seven_card_hand(self):
         reader = ScreenReader(self.config, self.templates, CardIdentity(ROOT / "config/deck_signatures.npz"))
         strip = cv2.imread(str(FIXTURES / "shang-chi-seven-card-hand.png"))
@@ -1233,6 +1277,51 @@ class VisionRegressions(unittest.TestCase):
         self.assertFalse(self.reader.read_lane_access(frame, 4)[1].locked)
         self.assertTrue(self.reader.read_lane_access(frame, 5)[1].locked)
         self.assertFalse(self.reader.read_lane_access(frame, None)[1].locked)
+
+    def test_compound_only_offers_its_own_lane_on_turn_five_even_if_full(self):
+        compound = ["AVENGERS CAMPOUND", "ON TURO 5, ALL CARDS", "MUST BE PLAYED HERE."]
+        cases = (
+            ("open", "4/6", [compound, [], []], {0, 1, 2}),
+            ("open", "5/6", [compound, [], []], {0}),
+            ("open", "5/6", [[], [], compound], {2}),
+            ("full", "5/6", [[], compound, []], set()),
+            ("open", "FINAL TURN", [compound, [], []], {0, 1, 2}),
+            ("open", "5/6", [["NIDAVELLIR"], [], []], {0, 1, 2}),
+        )
+        for board, turn, panels, offered in cases:
+            with (
+                self.subTest(board=board, turn=turn, panels=panels),
+                patch("src.vision.screen_reader.read_text", side_effect=[["END TURN", turn], ["RETREAT"], *panels]),
+                patch("src.vision.screen_reader.number", return_value=None),
+                patch.object(self.reader, "identify_hand"),
+            ):
+                state = self.reader.read(self.placement_frame(board), final_turn_hint=6)
+                self.assertEqual({play.lane for play in state.observation.plays}, offered)
+                if board == "full":
+                    self.assertEqual([lane.block_reason for lane in state.lanes], ["locked", "full", "locked"])
+
+    def test_lab_reopens_after_turn_five_and_respects_other_lane_rules(self):
+        lab = ["MINIATURIZED LAH", "ON TURNS 3, 4,LAND", "5, NO CARDS CAN BE", "ADDED HERE."]
+        frame = self.placement_frame("open")
+        for turn in (None, 2, 3, 4, 5, 6):
+            with self.subTest(turn=turn), patch(
+                "src.vision.screen_reader.read_text", side_effect=[["WAKANDA"], ["HELLFIRE CLUB"], lab],
+            ):
+                left, middle, right = self.reader.read_lane_access(frame, turn)
+                self.assertFalse(left.locked)
+                self.assertEqual(middle.card_play_restriction, LOCATION_CARD_RESTRICTIONS["hellfire_club"])
+                self.assertEqual(right.location_id, "miniaturized_lab")
+                self.assertEqual(right.locked, turn in (3, 4, 5))
+
+    def test_noisy_timed_location_titles_need_the_right_turn_and_rule(self):
+        for title in ("AVENGERS CAMPAUND", "AVENGERS COMPAUND", "AVENGERS CAMPOUND"):
+            rule = "ON TURN 5, ALL CARDS MUST BE PLAYED HERE."
+            self.assertEqual(location_identity([title, rule])[0], "avengers_compound")
+            self.assertIsNone(location_identity([title, rule.replace("5", "6")])[0])
+            self.assertIsNone(location_identity([title])[0])
+        self.assertIsNone(location_identity(["MINIATURIZED LAH", "CARDS HERE HAVE +2 POWER."])[0])
+        self.assertEqual(location_restrictions(["MINIATURIZED LAB"], 4), (4, True))
+        self.assertEqual(location_restrictions(["MINIATURIZED LAB"], 6), (4, False))
 
     def test_only_unconditional_or_active_lane_wide_restrictions_are_applied(self):
         cases = (

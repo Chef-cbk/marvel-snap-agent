@@ -46,6 +46,15 @@ def has_white_power_ink(image: np.ndarray) -> bool:
     return cv2.countNonZero(ink) >= MIN_DIGIT_AREA_FRACTION * ink.size
 
 
+def center_gold_ink(image: np.ndarray) -> np.ndarray:
+    """Keep potential signs beside a white numeral, excluding art above and below it."""
+    mid, margin = len(image) // 2, image.shape[1] // 5
+    ink = cv2.inRange(image, (140, 185, 220), (255, 255, 255))
+    ink[:mid - margin] = 0
+    ink[mid + margin + 1:] = 0
+    return ink
+
+
 def has_flat_side(image: np.ndarray) -> bool:
     """A solid cover can mimic the orange background of a single digit."""
     dx = image.shape[1] // 4
@@ -208,6 +217,15 @@ def number_glyphs(
     return negative, [patch for _, patch, _ in digits]
 
 
+def energy_pair(image: np.ndarray) -> list[np.ndarray] | None:
+    """Separate the two slanted digits before matching a single Energy glyph."""
+    hsv = cv2.cvtColor(image, cv2.COLOR_BGR2HSV).astype(np.float32)
+    mask = (hsv[:, :, 2] - 0.85 * hsv[:, :, 1] > 145).astype(np.uint8)
+    # A standalone 39 px crop can leave only one blank column beside the 0.
+    parts = number_glyphs(np.pad(mask, ((0, 0), (2, 2))))
+    return parts[1] if parts and not parts[0] and len(parts[1]) == 2 else None
+
+
 def isolated_white_digit(image: np.ndarray, *, gold_ink: np.ndarray | None = None) -> bool:
     """Check the full badge at native resolution so a faint edge stroke survives."""
     height, width = image.shape[:2]
@@ -232,8 +250,13 @@ def isolated_white_digit(image: np.ndarray, *, gold_ink: np.ndarray | None = Non
     if gold_ink is not None:
         # A bright rim can add separate arcs above and below the numeral.
         # A second digit or minus sits alongside its middle half.
-        main = 1 + stats[1:, cv2.CC_STAT_AREA].argmax()
+        main = 1 + (stats[1:, cv2.CC_STAT_AREA] * in_band).argmax()
         in_band &= np.abs(centers[1:, 1] - centers[main, 1]) <= stats[main, cv2.CC_STAT_HEIGHT] / 4
+        # The right rim can form a narrow vertical gold stroke. Preserve the
+        # left edge (a possible sign) and any white or wider second digit.
+        rim = (stats[1:, cv2.CC_STAT_LEFT] >= width - 2) & (stats[1:, cv2.CC_STAT_WIDTH] <= 2)
+        if rim.any() and not np.any(white_power_ink(image[:, -2:])):
+            in_band &= ~rim
     strokes = np.flatnonzero(in_band & (large | dash)) + 1
     if len(strokes) != 1:
         return False
@@ -276,11 +299,15 @@ class BadgeTemplates:
             self.lane_digits = (
                 (saved["lane_digit_labels"], saved["lane_digit_glyphs"]) if "lane_digit_labels" in saved else None
             )
+            self.energy_digits = (
+                (saved["energy_digit_labels"], saved["energy_digit_glyphs"]) if "energy_digit_labels" in saved else None
+            )
             self.ally_power = (
                 list(zip(saved["ally_power_labels"], saved["ally_power_glyphs"], strict=True))
                 if "ally_power_labels" in saved else []
             )
         self.lane_digit_holes = [] if self.lane_digits is None else [digit_holes(digit) for digit in self.lane_digits[1]]
+        self.energy_digit_holes = [] if self.energy_digits is None else [digit_holes(d) for d in self.energy_digits[1]]
 
     def read_ally_shield(self, image: np.ndarray, hsv: np.ndarray, x: int, y: int) -> int | None:
         # Overlapping nameplates can split a digit or connect it to the card art.
@@ -323,13 +350,18 @@ class BadgeTemplates:
 
     def _lane_value(self, negative: bool, digits: list[np.ndarray]) -> int | None:
         assert self.lane_digits is not None
-        labels, samples = self.lane_digits
+        return self._digit_value(negative, digits, self.lane_digits, self.lane_digit_holes)
+
+    @staticmethod
+    def _digit_value(negative: bool, digits: list[np.ndarray], references: tuple[np.ndarray, np.ndarray],
+                     reference_holes: list[tuple[str, ...]]) -> int | None:
+        labels, samples = references
         result = 0
         for digit in digits:
             errors = np.abs(samples - digit).mean(axis=(1, 2))
             # Location of enclosed holes separates otherwise similar glyphs such as 0, 6 and 9.
             holes = digit_holes(digit)
-            errors[np.array([sample_holes != holes for sample_holes in self.lane_digit_holes])] = np.inf
+            errors[np.array([sample_holes != holes for sample_holes in reference_holes])] = np.inf
             closest = int(errors.argmin())
             value = int(labels[closest])
             alternatives = errors[labels != value]
@@ -473,6 +505,14 @@ class BadgeTemplates:
         if image.size == 0:
             return None
         shield = image if wider is None else wider
+        if name == "energy":
+            pair = energy_pair(shield)
+            if pair:
+                # A 10 can match a translated 0. Never retry a pair as a single digit.
+                if self.energy_digits is None:
+                    return None
+                value = self._digit_value(False, pair, self.energy_digits, self.energy_digit_holes)
+                return value if value is not None and 10 <= value <= 30 else None
         if name == "power" and self.lane_digits is not None:
             # A buff can turn both digits green. The white template then sees only the frame.
             buffed = green_power_ink(shield)
@@ -486,8 +526,17 @@ class BadgeTemplates:
             ink = gold_power_ink(shield)
             if ink is not None:
                 value = self._gold_power(shield, ink, full_badge=wider is not None)
-                if value is not None or wider is None or buffed is None:
+                if value is not None or wider is None:
                     return value
+                if buffed is None:
+                    # Bright art below the shield can tint the padded crop gold.
+                    # Keep possible signs and leading digits beside the numeral.
+                    if gold_power_ink(image, allow_partial=True) is not None:
+                        return None
+                    if not isolated_white_digit(wider, gold_ink=center_gold_ink(wider)):
+                        return None
+                    white = self._retry_power(wider)
+                    return white if white is not None and 0 <= white <= 9 else None
                 # Bright shield edges can look gold even when the numeral is green.
                 # A yellow highlight can still have a stronger green channel.
                 # Keep the veto for actual gold in the central third.
@@ -535,10 +584,10 @@ class BadgeTemplates:
             # A second tall stroke makes the loop count ambiguous.
             if bright_power and best[0] == 0 and loops is None and not isolated_white_digit(shield):
                 return None
-            # Purple glare can open the lower loop of a white 6. The template
-            # identifies the shape, but its central crop cannot rule out -6 or 16.
-            if name == "power" and best[0] == 6 and self.lane_digits is not None:
-                return 6 if isolated_white_digit(shield) else None
+            # A central template alone cannot rule out -1, 11, -6 or 16.
+            if name == "power" and best[0] in (1, 6) and self.lane_digits is not None:
+                gold = center_gold_ink(shield) if best[0] == 1 else None
+                return best[0] if isolated_white_digit(shield, gold_ink=gold) else None
             # A partially hidden white 12 can match a whole 2. Require the
             # same shield and digit checks as the enlarged reading.
             if (name == "power" and best[0] == 2 and wider is not None

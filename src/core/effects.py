@@ -24,13 +24,40 @@ class Subject:
     tokens_each_lane: bool = False
 
 
-# Dino Tempo. Current Cost and Power come from live badges.
-CURRENT_DECK = (
+DEFAULT_DECK = "kazar"
+DECK_NAMES = {"kazar": "Ka-Zar", "dino-tempo": "Dino Tempo"}
+
+# Current Cost and Power come from live badges.
+KAZAR_COSTS = {
+    "sunspot": 1, "ant_man": 1, "america_chavez": 1, "iceman": 1, "squirrel_girl": 1, "blade": 1,
+    "angela": 2, "bishop": 3, "strong_guy": 3, "sword_master": 3, "ka_zar": 4, "blue_marvel": 5,
+}
+DINO_TEMPO = (
     "sunspot", "america_chavez", "iceman", "agent_13", "okoye", "scarlet_witch",
     "cable", "ironheart", "shang_chi", "moon_girl", "devil_dinosaur", "spider_woman",
 )
 
+# Ka-Zar checks the printed cost in play, independent of the Energy spent.
+# Leave unidentified cards out, even when the current badge reads 1.
+ONE_COST_CARDS = frozenset(card for card, cost in KAZAR_COSTS.items() if cost == 1) | frozenset({
+    "agent_13", "ebony_maw", "hawkeye", "nightcrawler", "quicksilver", "raptor", "rocket_raccoon",
+    "squirrel", "uatu",
+})
+
 CARDS = {
+    "ant_man": Subject("Ant-Man", Effect("ongoing", "buff_full_lane", "Gain 4 Power when this side is full.", 4)),
+    "squirrel_girl": Subject("Squirrel Girl", Effect(
+        "on_reveal", "add_other_lanes", "Send a 1-Power Squirrel to each other lane with space.", 1,
+    ), token_id="squirrel"),
+    "blade": Subject("Blade", Effect("on_reveal", "discard_right", "Discard the last card in hand.")),
+    "angela": Subject("Angela", Effect("after_play", "grow_here", "Gain 1 Power per later play here.", 1)),
+    "bishop": Subject("Bishop", Effect("after_play", "grow_anywhere", "Gain 1 Power per later play in any lane.", 1)),
+    "strong_guy": Subject("Strong Guy", Effect(
+        "ongoing", "buff_small_hand", "Gain 6 Power with at most one card in hand.", 6, 1,
+    )),
+    "sword_master": Subject("Sword Master", Effect("on_reveal", "discard_odd", "Discard one odd-Cost card.")),
+    "ka_zar": Subject("Ka-Zar", Effect("ongoing", "buff_one_cost", "Give 1-Cost allies +1 Power.", 1)),
+    "blue_marvel": Subject("Blue Marvel", Effect("ongoing", "buff_other_allies", "Give other allies +1 Power.", 1)),
     "america_chavez": Subject("America Chavez", Effect("on_reveal", "buff_deck_top", "Give the next card in your deck +3 Power.", 3)),
     "uatu": Subject("Uatu the Watcher", Effect("game_start", "preview_locations", "See unrevealed locations from game start.")),
     "agent_13": Subject("Agent 13", Effect("on_reveal", "generate_hand", "Add a random card to your hand.", limit=1)),
@@ -52,10 +79,6 @@ CARDS = {
 
 CARD_NAMES = {
     **{card_id: card.name for card_id, card in CARDS.items()},
-    "angela": "Angela",
-    "ant_man": "Ant-Man",
-    "blade": "Blade",
-    "blue_marvel": "Blue Marvel",
     "brood": "Brood",
     "broodling": "Broodling",
     "captain_america": "Captain America",
@@ -102,6 +125,7 @@ CARD_NAMES = {
 }
 
 LOCATIONS = {
+    "limbo": Subject("Limbo", Effect("continuous", "extend_game", "This game has a seventh turn.", limit=7)),
     "washington_dc": Subject("Washington D.C.", Effect("continuous", "buff_no_ability", "Cards here without abilities gain +3 Power.", 3)),
     "tinkerers_workshop": Subject("Tinkerer's Workshop", Effect("on_flip", "grant_energy", "Gain 1 extra Energy this turn.", 1)),
     "the_big_house": Subject("The Big House", Effect("continuous", "deny_expensive", "Cards costing 4 or more cannot be played here.", limit=4)),
@@ -111,10 +135,19 @@ LOCATIONS = {
     "klyntar": Subject("Klyntar", Effect("end_turn", "merge_allies", "Your cards here merge after turn 4.", limit=4)),
     "kyln": Subject("Kyln", Effect("continuous", "lock_after_turn", "Placements end after turn 4.", limit=4)),
     "the_vault": Subject("The Vault", Effect("continuous", "lock_on_turn", "No placements on turn 6.", limit=6)),
+    "avengers_compound": Subject("Avengers Compound", Effect(
+        "continuous", "require_play_here", "On turn 5, all cards must be played here.", limit=5,
+    )),
+    "miniaturized_lab": Subject("Miniaturized Lab", Effect(
+        "continuous", "deny_additions", "On turns 3, 4, and 5, no cards can be added here.",
+    )),
     "flooded": Subject("Flooded", Effect("continuous", "deny_placement", "No placements here.")),
     "sanctum_sanctorum": Subject("Sanctum Sanctorum", Effect("continuous", "deny_placement", "No placements here.")),
     "the_space_throne": Subject("The Space Throne", Effect("continuous", "limit_board_slots", "Only one card fits on each side.", limit=1)),
     "kamar_taj": Subject("Kamar-Taj", Effect("continuous", "repeat_on_reveal", "On Reveal abilities here fire twice.", 2)),
+    "dark_dimension": Subject("Dark Dimension", Effect(
+        "continuous", "delay_reveal", "Cards here stay face down until the game ends.",
+    )),
     "knowhere": Subject("Knowhere", Effect("continuous", "suppress_on_reveal", "On Reveal abilities here do not trigger.")),
     "wakanda": Subject("Wakanda", Effect("continuous", "prevent_destruction", "Protect all cards here from destruction.")),
     "deep_space": Subject("Deep Space", Effect("continuous", "disable_card_text", "Cards here have their text disabled.")),

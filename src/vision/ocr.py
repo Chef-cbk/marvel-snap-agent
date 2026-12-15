@@ -114,10 +114,13 @@ def end_turn_text(image: np.ndarray) -> list[str]:
     # A resampled fraction can lose contrast. Check the small denominator
     # separately so the larger first digit cannot decide the whole fraction.
     denominator = ink[33:63, 72:96]
-    if max(_score(denominator, key) for key in ("six_narrow", "six_wide")) < 0.88:
+    six = max(_score(denominator, key) for key in ("six_narrow", "six_wide"))
+    seven = max(_score(denominator, key) for key in ("seven_1", "seven_3"))
+    if max(six, seven) < 0.88 or abs(six - seven) < 0.04:
         return ["END TURN"]
-    turn = _match(ink[30:], "turn_", 0.91, 0.04)
-    return ["END TURN", f"{turn}/6"] if turn else ["END TURN"]
+    total = 7 if seven > six else 6
+    turn = _match(ink[30:], "turn7_" if total == 7 else "turn_", 0.91, 0.04)
+    return ["END TURN", f"{turn}/{total}"] if turn else ["END TURN"]
 
 
 def retreat_text(image: np.ndarray) -> list[str]:
